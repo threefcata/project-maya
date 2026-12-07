@@ -115,6 +115,15 @@ struct FeedPlan {
     std::vector<int> cone;   // (the cone: the row each layer from `skip` on starts at, later layer by layer; empty: the cut)
 };
 
+/// Work offered to the shared prefill pipeline. `after` is the remaining
+/// prompt span before the next checkpoint: retain its ordinary YOCO plan.
+struct PrefillInput {
+    int seq = -1;
+    const int* tokens = nullptr;
+    int rows = 0;
+    int after = 0;
+};
+
 struct Stats {
     int64_t tokens = 0;
     int64_t experts = 0, cpu_experts = 0;   // routed experts run, and how many of them on the CPU lane
@@ -227,6 +236,21 @@ public:
     const std::vector<LogprobRow>& logprobs() const;
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
+    /// Consume known prompt spans from distinct conversation slots in one
+    /// mixed-session pass. Each span <= prefill_multi_max(). Not speculative:
+    /// every row commits and seeds its own conversation's DSpark rings.
+    /// Callers retain responsibility for checkpoints, progress and cancellation.
+    bool prefill_multi(const int* seqs, const int* const* tokens, const int* lengths,
+                       int n, std::string& err);
+    /// Maximum rows per session for paired prefill (small windows unless the
+    /// experimental straight-pipeline chunk executor is explicitly enabled).
+    int prefill_multi_max() const;
+    /// A bounded queue of chunks from any ready text sessions (one is valid).
+    /// Every input commits on success. Progress is committed-through-pipeline
+    /// rows per session within this submission, not a mutation of host state.
+    int prefill_queue_budget() const;
+    bool prefill_queue(const std::vector<PrefillInput>& inputs, std::string& err,
+                       const std::function<void(int, int)>& progress = {});
 
     /// The DSpark drafter (speculative decoding): its block size (0: not loaded), drafts for the positions after `y`
     /// (y: the token at pos(), not fed yet) with their confidences, and the verification of [y, drafts]: how many of the

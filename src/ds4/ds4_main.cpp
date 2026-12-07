@@ -2202,6 +2202,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const char* v = read_env("MAYA_DS4_READ_ORDER");
             return v == nullptr || std::string(v) != "arrival";
         }();
+        const bool concurrent_prefill = [&] {
+            const char* v = read_env("MAYA_DS4_CONCURRENT_PREFILL");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        if (concurrent_prefill)
+            std::fprintf(stderr, "maya ds4 serve: concurrent text prefill enabled; at most %d rows per session per pass, with per-session DSpark state\n",
+                         m.prefill_multi_max());
         // MAYA_DS4_READ_PIECE=<chunks>: a piece is that many chunks a pipeline stage (1); MAYA_DS4_READ_ROUNDS=<n>: the
         // running answers write n tokens each (n rounds) between two pieces (1); MAYA_DS4_READ_SHARE=<percent>: instead,
         // they write for that share of the time, their rounds' against the last piece's (a round at least; 0: off)
@@ -2709,7 +2716,135 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the next prompt in line reads a piece (its first token picked once it is all read), then goes to the back.
         // Alone - no other prompt read, no answer running - the rest of it in one run, the pipeline full throughout,
         // until a line comes (a request: the run ends at the next chunk all stages reach, and pieces again)
+        uint64_t concurrent_prefill_batches = 0;
+        const auto read_chunks = [&]() -> bool {
+            const int budget = m.prefill_queue_budget();
+            if (!concurrent_prefill || !read_pieces || budget <= 0 || read_line.empty()) return false;
+            std::vector<Act*> ready;
+            for (Act* a : read_line) {
+                // Let ordinary read_turn process cancellation and checkpoint
+                // boundaries in FIFO order instead of starving them.
+                if (a->done || !a->reading || in.stopped(a->r.rid)) return false;
+                if (!a->P.pics.empty()) {
+                    if (ready.empty()) return false;
+                    continue;
+                }
+                size_t end = a->r.ids.size() - 1;
+                if (a->P.next_cut < a->P.cuts.size())
+                    end = std::min(end, (size_t) a->P.cuts[a->P.next_cut].pos);
+                if (end <= a->P.done + 1) {
+                    if (ready.empty()) return false;
+                    continue;
+                }
+                ready.push_back(a);
+            }
+            if (ready.empty()) return false;
+            std::vector<maya::ds4::PrefillInput> inputs;
+            for (Act* a : ready) {
+                const size_t upto = a->P.next_cut < a->P.cuts.size()
+                    ? (size_t) a->P.cuts[a->P.next_cut].pos : a->r.ids.size();
+                const size_t end = std::min(upto, a->r.ids.size() - 1);
+                const int rows = (int) std::min((size_t) budget / ready.size(), end - a->P.done - 1);
+                inputs.push_back({a->seq, a->r.ids.data() + a->P.done, rows,
+                                  (int) (upto - a->P.done - (size_t) rows)});
+            }
+            const auto progress = [&](int seq, int rows) {
+                for (Act* a : ready) if (a->seq == seq) {
+                    const double ms = now_ms() - a->P.t0;
+                    const size_t done = a->P.done + (size_t) rows;
+                    std::printf("PP %lld %zu %zu %.1f %.1f %zu\n", a->r.rid, done, a->r.ids.size(),
+                                ms, ms > 0 ? 1000.0 * (double) (done - a->P.from) / ms : 0.0, a->P.from);
+                    beat();
+                    std::fflush(stdout);
+                }
+            };
+            std::string error;
+            const double begin = now_ms();
+            if (!m.prefill_queue(inputs, error, progress)) {
+                for (Act* a : ready) {
+                    bind(a->seq);
+                    m.reset();
+                    held.clear();
+                    std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n",
+                                a->r.rid, error.c_str(), a->r.rid, a->r.ids.size());
+                    a->ended = a->done = true;
+                }
+                std::fflush(stdout);
+                return true;
+            }
+            const double elapsed = now_ms() - begin;
+            for (size_t i = 0; i < ready.size(); ++i) {
+                Act& a = *ready[i];
+                a.P.done += (size_t) inputs[i].rows;
+                if (a.P.tail_at >= 0)
+                    (a.P.done > (size_t) a.P.tail_at ? a.P.ms_tail : a.P.ms_main) += elapsed;
+                a.P.next_pp = a.P.done + 64;
+                const auto it = std::find(read_line.begin(), read_line.end(), &a);
+                if (it != read_line.end()) read_line.erase(it);
+                read_line.push_back(&a);
+            }
+            for (Act* a : ready) progress(a->seq, 0);
+            beat();
+            std::fflush(stdout);
+            return true;
+        };
+        const auto read_pair = [&]() -> bool {
+            if (!concurrent_prefill || !read_pieces || read_line.size() < 2) return false;
+            Act* pair[2] = {read_line[0], read_line[1]};
+            int seqs[2], lengths[2];
+            const int* tokens[2];
+            for (int i = 0; i < 2; ++i) {
+                Act& a = *pair[i];
+                if (a.done || !a.reading || in.stopped(a.r.rid) || !a.P.pics.empty()) return false;
+                size_t end = a.r.ids.size() - 1; // final row/checkpoints use the ordinary feed path
+                if (a.P.next_cut < a.P.cuts.size())
+                    end = std::min(end, (size_t) a.P.cuts[a.P.next_cut].pos);
+                // Stop before the boundary itself, so ordinary prompt_piece
+                // owns mark(), shared prefix retention and all associated state.
+                if (end <= a.P.done + 1) return false;
+                lengths[i] = (int) std::min((size_t) m.prefill_multi_max(), end - a.P.done - 1);
+                seqs[i] = a.seq;
+                tokens[i] = a.r.ids.data() + a.P.done;
+            }
+            std::string error;
+            const double begin = now_ms();
+            if (!m.prefill_multi(seqs, tokens, lengths, 2, error)) {
+                for (Act* ap : pair) {
+                    bind(ap->seq);
+                    m.reset();
+                    held.clear();
+                    std::printf("ERR %lld %s\n", ap->r.rid, error.c_str());
+                    std::printf("DONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n",
+                                ap->r.rid, ap->r.ids.size());
+                    ap->ended = ap->done = true;
+                }
+                std::fflush(stdout);
+                return true;
+            }
+            const double elapsed = now_ms() - begin;
+            for (int i = 0; i < 2; ++i) {
+                Act& a = *pair[i];
+                a.P.done += (size_t) lengths[i];
+                if (a.P.tail_at >= 0)
+                    (a.P.done > (size_t) a.P.tail_at ? a.P.ms_tail : a.P.ms_main) += elapsed;
+                if (a.P.done >= a.P.next_pp) {
+                    const double ms = now_ms() - a.P.t0;
+                    std::printf("PP %lld %zu %zu %.1f %.1f %zu\n", a.r.rid, a.P.done, a.r.ids.size(),
+                                ms, ms > 0 ? 1000.0 * (double) (a.P.done - a.P.from) / ms : 0.0, a.P.from);
+                    a.P.next_pp = a.P.done + 64;
+                }
+            }
+            beat();
+            std::fflush(stdout);
+            if (++concurrent_prefill_batches == 1 || concurrent_prefill_batches % 128 == 0)
+                std::fprintf(stderr, "maya ds4 serve: concurrent-prefill batches=%llu rid=%lld,%lld rows=%d,%d\n",
+                             (unsigned long long) concurrent_prefill_batches, pair[0]->r.rid, pair[1]->r.rid,
+                             lengths[0], lengths[1]);
+            return true;
+        };
         const auto read_turn_next = [&](bool answering) {
+            if (read_chunks()) return;
+            if (read_pair()) return;
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
@@ -3200,6 +3335,141 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
 int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
     const int N = m.seq_count(), V = m.vocab();
     std::string err;
+    // Opt-in regression for committed multi-session prefill spans. Each
+    // conversation reaches a different position; the next ordinary step checks
+    // continuation state, including DSpark seeding by step_runs(spec=false).
+    if (std::getenv("MAYA_DS4_PREFILL_CHECK") != nullptr) {
+        if (N != 2 || ids.size() < 8) {
+            std::fprintf(stderr, "prefill check needs --parallel 2 and at least eight input tokens\n");
+            return 1;
+        }
+        const bool queue_check = std::getenv("MAYA_DS4_PREFILL_QUEUE_CHECK") != nullptr;
+        const int cap = queue_check ? m.prefill_queue_budget() : m.prefill_multi_max();
+        if (cap < 2) { std::fprintf(stderr, "shared prefill queue unavailable\n"); return 1; }
+        int first = cap > m.verify_max() / 2 ? std::min(cap, 129) : cap;
+        if (const char* rows = std::getenv("MAYA_DS4_PREFILL_CHECK_ROWS")) {
+            const int requested = std::atoi(rows);
+            if (requested < 2 || requested > cap) {
+                std::fprintf(stderr, "prefill check rows must be between two and %d\n", cap);
+                return 1;
+            }
+            first = requested;
+        }
+        const int lengths[2] = {first, first > 32 ? first - 31 : first - 1};
+        const int tails[2] = {queue_check ? 1024 : 0, queue_check ? 769 : 0};
+        std::vector<int> spans[2];
+        std::vector<float> expected[2], fed_expected[2], repeated[2], actual;
+        std::vector<int> seed_drafts[2];
+        int seed_accepted[2] = {}, seed_next[2] = {};
+        const auto seed_check = [&](int i, bool reference) -> bool {
+            if (!m.has_drafter()) return true;
+            const int y = m.sample(0.0f, 1.0f, 0, 0.0f, 0, 0);
+            std::vector<int> drafts;
+            std::vector<float> confidence;
+            int accepted = 0, next = -1;
+            if (!m.draft(y, drafts, confidence, err) ||
+                !m.verify(y, drafts, 0.0f, 1.0f, 0, 0.0f, 0, 0, accepted, next, err)) return false;
+            if (reference) {
+                seed_drafts[i] = drafts;
+                seed_accepted[i] = accepted;
+                seed_next[i] = next;
+                return true;
+            }
+            const bool same = drafts == seed_drafts[i] && accepted == seed_accepted[i] && next == seed_next[i];
+            std::printf("prefill DSpark seed check: seq=%d drafts=%zu accepted=%d next=%d reference_same=%s\n",
+                        i, drafts.size(), accepted, next, same ? "yes" : "no");
+            return same;
+        };
+        const auto reference = [&](int i) -> bool {
+            // Compare the chunk pipeline against the same single-session
+            // chunk kernels, not token-at-a-time GEMV versus FP16 GEMM.
+            if (cap > m.verify_max() / 2)
+                return m.feed(spans[i].data(), lengths[i], 0, err, tails[i]) &&
+                       (tails[i] == 0 || m.feed(spans[i].data() + lengths[i], tails[i], 0, err)) &&
+                       m.step(spans[i][(size_t) lengths[i] + tails[i]], true, err);
+            for (int j = 0; j <= lengths[i]; ++j)
+                if (!m.step(spans[i][(size_t) j], j == lengths[i], err)) return false;
+            return true;
+        };
+        for (int i = 0; i < 2; ++i) {
+            for (int j = 0; j < lengths[i] + tails[i] + 1; ++j)
+                spans[i].push_back(ids[((size_t) j + (size_t) i) % ids.size()]);
+            m.seq_bind(i);
+            m.reset();
+            if (!reference(i)) {
+                std::fprintf(stderr, "prefill check reference: %s\n", err.c_str());
+                return 1;
+            }
+            if (!m.logits(expected[i])) return 1;
+            m.reset();
+            if (!reference(i)) return 1;
+            if (!m.logits(repeated[i])) return 1;
+            m.reset();
+            if (!m.feed(spans[i].data(), lengths[i], 0, err, tails[i]) ||
+                (tails[i] != 0 && !m.feed(spans[i].data() + lengths[i], tails[i], 0, err)) ||
+                !m.step(spans[i][(size_t) lengths[i] + tails[i]], true, err) ||
+                !m.logits(fed_expected[i])) return 1;
+            if (!seed_check(i, true)) {
+                std::fprintf(stderr, "prefill reference DSpark seed check: %s\n", err.c_str());
+                return 1;
+            }
+        }
+        const int seqs[2] = {0, 1};
+        const int* rows[2] = {spans[0].data(), spans[1].data()};
+        for (int i = 0; i < 2; ++i) { m.seq_bind(i); m.reset(); }
+        const bool batch_ok = queue_check
+            ? m.prefill_queue({{0, rows[0], lengths[0], tails[0]},
+                               {1, rows[1], lengths[1], tails[1]}}, err)
+            : m.prefill_multi(seqs, rows, lengths, 2, err);
+        if (!batch_ok) {
+            std::fprintf(stderr, "prefill check batch: %s\n", err.c_str());
+            return 1;
+        }
+        if (queue_check)
+            for (int i = 0; i < 2; ++i)
+                if (!m.prefill_queue({{i, rows[i] + lengths[i], tails[i], 0}}, err)) {
+                    std::fprintf(stderr, "prefill single-session queue continuation: %s\n", err.c_str());
+                    return 1;
+                }
+        bool prefill_ok = true;
+        for (int i = 0; i < 2; ++i) {
+            m.seq_bind(i);
+            if (m.pos() != lengths[i] + tails[i] ||
+                !m.step(spans[i][(size_t) lengths[i] + tails[i]], true, err) || !m.logits(actual) ||
+                actual.size() != expected[i].size()) {
+                std::fprintf(stderr, "prefill check continuation: %s\n", err.c_str());
+                return 1;
+            }
+            double delta = 0, feed_delta = 0, repeat_delta = 0, batch_feed_delta = 0;
+            double stable_delta = 0, stable_feed_delta = 0;
+            for (size_t j = 0; j < actual.size(); ++j) {
+                if (!std::isfinite(actual[j]) || !std::isfinite(expected[i][j]) ||
+                    !std::isfinite(repeated[i][j]) || !std::isfinite(fed_expected[i][j])) return 1;
+                delta = std::max(delta, (double) std::fabs(actual[j] - expected[i][j]));
+                feed_delta = std::max(feed_delta, (double) std::fabs(fed_expected[i][j] - expected[i][j]));
+                repeat_delta = std::max(repeat_delta, (double) std::fabs(repeated[i][j] - expected[i][j]));
+                batch_feed_delta = std::max(batch_feed_delta, (double) std::fabs(actual[j] - fed_expected[i][j]));
+                stable_delta = std::max(stable_delta, (double) std::fabs(actual[j] - repeated[i][j]));
+                stable_feed_delta = std::max(stable_feed_delta,
+                                             (double) std::fabs(fed_expected[i][j] - repeated[i][j]));
+            }
+            std::printf("prefill check: seq=%d rows=%d continuation max_logit_delta=%.9g\n", i, lengths[i], delta);
+            std::printf("prefill diagnostic: seq=%d repeat_delta=%.9g ordinary_feed_delta=%.9g batch_vs_feed_delta=%.9g\n",
+                        i, repeat_delta, feed_delta, batch_feed_delta);
+            std::printf("prefill stable check: seq=%d batch_vs_repeat=%.9g feed_vs_repeat=%.9g batch_vs_feed=%.9g cold_reference_changed=%s\n",
+                        i, stable_delta, stable_feed_delta, batch_feed_delta, repeat_delta > 1e-3 ? "yes" : "no");
+            // Keep cold-start drift visible above. Require agreement between
+            // three subsequent executions using distinct batching paths;
+            // a cold-start mismatch is not evidence of mixed-session error.
+            prefill_ok = prefill_ok && stable_delta <= 1e-3 &&
+                         stable_feed_delta <= 1e-3 && batch_feed_delta <= 1e-3;
+            if (!seed_check(i, false)) {
+                std::fprintf(stderr, "prefill DSpark seed mismatch: %s\n", err.c_str());
+                prefill_ok = false;
+            }
+        }
+        if (!prefill_ok) return 1;
+    }
     std::vector<std::vector<int>> prompts((size_t) N);
     for (int i = 0; i < N; ++i) {
         const size_t len = ids.size() > (size_t) (5 * i + 2) ? ids.size() - (size_t) (5 * i) : ids.size();

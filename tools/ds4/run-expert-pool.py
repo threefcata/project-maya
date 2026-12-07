@@ -37,6 +37,10 @@ def main():
     p.add_argument("--context", type=int, default=32768)
     p.add_argument("--parallel", type=int, choices=(1, 2), default=1,
                    help="number of concurrent conversations on the HIP engine")
+    p.add_argument("--concurrent-prefill", action="store_true",
+                   help="batch text prefill spans from both conversation slots; compatible with DSpark")
+    p.add_argument("--concurrent-prefill-chunks", action="store_true",
+                   help="shared session-tagged chunk queue (implies --concurrent-prefill; straight layer splits only)")
     p.add_argument("--port", type=int, default=8090)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--dspark", choices=("on", "none"), default="none")
@@ -70,6 +74,10 @@ def main():
             p.error(f"each helper must be a distinct detected T10 ordinal; detected: {list(detected)}")
     if not 1 <= len(heads) <= MAX_HIP_HEADS or len(set(heads)) != len(heads) or min(heads) < 0:
         p.error(f"select up to {MAX_HIP_HEADS} distinct nonnegative HIP ordinals")
+    if a.concurrent_prefill_chunks:
+        a.concurrent_prefill = True
+    if a.concurrent_prefill and a.parallel != 2:
+        p.error("--concurrent-prefill requires --parallel 2")
     if len(heads) > 1 and a.kv_dir is not None:
         p.error("use a fresh state without --kv-dir for the experimental multi-head layout")
     with socket.socket() as sock:
@@ -87,13 +95,21 @@ def main():
     for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL",
                 "MAYA_API_KEY", "MAYA_MIXED_FRONT", "DS4_SPLIT", "DS4_RHELPER", "DS4_RHELPER_SERVE", "DS4_RHELPER_POOL",
                 "DS4_RHELPER_SHARD", "DS4_RHELPER_POOL_PREFILL", "DS4_RHELPER_RESIDENCY", "DS4_RHELPER_POOL_F16",
-                "DS4_RHELPER_POOL_SWAP", "DS4_RHELPER_POOL_PIN_OUT", "DS4_RHELPER_POOL_LEADS"):
+                "DS4_RHELPER_POOL_SWAP", "DS4_RHELPER_POOL_PIN_OUT", "DS4_RHELPER_POOL_LEADS",
+                "DS4_CONCURRENT_PREFILL", "MAYA_DS4_CONCURRENT_PREFILL",
+                "MAYA_DS4_CONCURRENT_PREFILL_CHUNKS", "DS4_CONCURRENT_PREFILL_CHUNKS",
+                "MAYA_DS4_PREFILL_FIXED_HELPERS"):
         clean.pop(key, None)
     front_env = dict(ROCR_VISIBLE_DEVICES="GPU-02b51d3f1d81e016", DS4_BORROW="0", MAYA_DS4_SLOT_KEEP="0",
                      DS4_LANE_CAL=str(state / "front-lane.txt"), MAYA_DS4_LATE_FILE="none",
                      MAYA_DS4_LT_STORE=str(state / "front-lt.txt"))
     if a.hip_heads is not None:
         front_env.pop("ROCR_VISIBLE_DEVICES")
+    if a.concurrent_prefill:
+        front_env["MAYA_DS4_CONCURRENT_PREFILL"] = "1"
+    if a.concurrent_prefill_chunks:
+        front_env["MAYA_DS4_CONCURRENT_PREFILL_CHUNKS"] = "1"
+        front_env["MAYA_DS4_PREFILL_FIXED_HELPERS"] = "1"
     kv_lock = None
     if a.kv_dir is not None:
         kv_dir = a.kv_dir.resolve()

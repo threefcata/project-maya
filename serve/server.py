@@ -3272,10 +3272,16 @@ class Service:
         memo = prompt_memo_on()
         turn_mark("render_start")
         if memo:
-            if getattr(self, "_lit_memo", None) is None:
-                self._lit_memo = LiteralMemo(self.literals)
-                self._prompt_memo = PromptMemo(self.tok, self.literals)
-            marked, marked_tools, changed = self._lit_memo.mark_literals(messages, tools)
+            memos = getattr(self, "_render_memos", None)
+            if memos is None:
+                # Publish a complete pair. Concurrent first requests may each
+                # construct one, but neither can observe a half-initialized
+                # pair or switch memos midway through rendering.
+                memos = (LiteralMemo(self.literals), PromptMemo(self.tok, self.literals))
+                self._render_memos = memos
+                self._lit_memo, self._prompt_memo = memos
+            literal_memo, prompt_memo = memos
+            marked, marked_tools, changed = literal_memo.mark_literals(messages, tools)
         else:
             marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
         turn_mark("marked")
@@ -3286,8 +3292,8 @@ class Service:
             # does not know means 'max'): with thinking off the answer was written inside an open <think>.  Close
             # it empty, the form the same template writes for a past turn that did not think.
             prompt += "</think>"
-        if memo and not suffix and self._prompt_memo.usable():
-            ids = self._prompt_memo.encode(prompt, changed)
+        if memo and not suffix and prompt_memo.usable():
+            ids = prompt_memo.encode(prompt, changed)
             turn_mark("encoded")
             if os.environ.get("MAYA_PROMPT_MEMO") == "verify":   # (the whole way too: a test's, every prompt)
                 if changed:

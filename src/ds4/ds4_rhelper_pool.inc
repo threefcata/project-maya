@@ -67,6 +67,12 @@
         return rh_prompt_lanes == 1 ? kRhJobs : (size_t) rh_prompt_lanes;
     }
 
+    bool rh_pool_fixed_prefill() const {
+        const char* v = std::getenv("MAYA_DS4_PREFILL_FIXED_HELPERS");
+        if (v == nullptr) v = std::getenv("MAYA_DS4_CONCURRENT_PREFILL_CHUNKS");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }
+
     bool rh_pool_read_residency(std::string& err) {
         if (!rh_pool_shards || rh_pool_residency.empty()) return true;
         const double deadline = now_ms() + 180000;
@@ -157,6 +163,13 @@
 
     bool rh_pool_prompt_start(const Chunk& c, const Layer& l, int T, std::vector<RhPoolPromptJob>& jobs, std::string& err) {
         const int lane = l.dev;
+        const bool fixed = rh_pool_fixed_prefill();
+        if (fixed)
+            for (const RhPoolPeer& p : rh_peers)
+                if (!p.healthy->load() || p.hdr->dead) {
+                    err = "fixed prefill helper unavailable; reload required";
+                    return false;
+                }
         RhLeadPrompt& q = rh_lead_prompt[(size_t) lane];
         const double start = now_ms();
         CK(cudaStreamSynchronize(q.copy));
@@ -187,12 +200,13 @@
             }
         std::vector<std::vector<int>> by_peer(rh_peers.size());
         std::vector<std::vector<std::pair<int, int>>> cold(rh_peers.size());
-        const size_t queue_limit = rh_pool_prompt_queue_limit();
+        const size_t queue_limit = fixed ? kRhJobs : rh_pool_prompt_queue_limit();
         std::vector<unsigned long long> backlog(rh_peers.size(), queue_limit);
         for (size_t i = 0; i < rh_peers.size(); ++i) {
             const RhPoolPeer& p = rh_peers[i];
             const auto& m = p.mailboxes[(size_t) lane];
-            if (p.healthy->load() && !p.hdr->dead &&
+            if (fixed) backlog[i] = 0; // placement must not depend on other heads' queue timing
+            else if (p.healthy->load() && !p.hdr->dead &&
                 (m.submitted == 0 || rh_prompt_done(*p.hdr, lane) == m.submitted))
                 backlog[i] = rh_pool_backlog(p);
         }
@@ -236,15 +250,26 @@
         if (++q.seq == 0) ++q.seq;
         const unsigned seq = q.seq;
         std::vector<RhPoolPromptJob> packed(rh_peers.size());
+        std::atomic<bool> fixed_failed{false};
         const auto pack = [&](int index) {
             const size_t i = (size_t) index;
             if (by_peer[i].empty() && cold[i].empty()) return;
             RhPoolPeer& p = rh_peers[i];
-            if (!p.healthy->load() || p.hdr->dead) return;
+            if (!p.healthy->load() || p.hdr->dead) {
+                if (fixed) fixed_failed.store(true);
+                return;
+            }
             auto& m = p.mailboxes[(size_t) lane];
             // A request can fail after submitting work but before joining it.
             // Do not reuse a mailbox while that worker can still access it.
-            if (m.submitted != 0 && rh_prompt_done(*p.hdr, lane) != m.submitted) return;
+            if (fixed)
+                while (m.submitted != 0 && rh_prompt_done(*p.hdr, lane) != m.submitted &&
+                       p.healthy->load() && !p.hdr->dead && now_ms() < deadline)
+                    std::this_thread::sleep_for(std::chrono::microseconds(20));
+            if (m.submitted != 0 && rh_prompt_done(*p.hdr, lane) != m.submitted) {
+                if (fixed) fixed_failed.store(true);
+                return;
+            }
             std::atomic_thread_fence(std::memory_order_acquire);
             uint8_t* const mailbox = p.base + rh_prompt_shift(lane);
             auto* take = mailbox + rh_off_ptake;
@@ -282,9 +307,19 @@
             }
             if (job.rows == 0) return;
             job.seq = seq;
-            std::lock_guard<std::mutex> lock(*p.mu);
-            const auto head = p.hdr->head;
-            if (!p.healthy->load() || p.hdr->dead || head - p.hdr->tail >= queue_limit) return;
+            std::unique_lock<std::mutex> lock(*p.mu);
+            auto head = p.hdr->head;
+            while (fixed && head - p.hdr->tail >= queue_limit &&
+                   p.healthy->load() && !p.hdr->dead && now_ms() < deadline) {
+                lock.unlock();
+                std::this_thread::sleep_for(std::chrono::microseconds(20));
+                lock.lock();
+                head = p.hdr->head;
+            }
+            if (!p.healthy->load() || p.hdr->dead || head - p.hdr->tail >= queue_limit) {
+                if (fixed) fixed_failed.store(true);
+                return;
+            }
             auto* queue = (RhJob*) (p.base + 4096);
             queue[head % kRhJobs] = {l.il, job.rows, job.seq,
                                      ((unsigned) lane << 2) | (rh_pool_prefill_f16 ? 2u : 1u)};
@@ -295,6 +330,10 @@
         };
         if (q.packers) q.packers->run((int) rh_peers.size(), pack);
         else pack(0);
+        if (fixed_failed.load()) {
+            err = "fixed prefill helper dispatch failed; reload required";
+            return false;
+        }
         for (auto& job : packed)
             if (job.rows > 0) jobs.push_back(std::move(job));
         q.stage_ms += staged - start;
@@ -320,6 +359,10 @@
             q.wait_ms += now_ms() - wait;
             if (seq_done != job.seq) {
                 p.healthy->store(false);
+                if (rh_pool_fixed_prefill()) {
+                    err = "fixed prefill helper result unavailable; reload required";
+                    return false;
+                }
                 std::fprintf(stderr, "ds4: expert pool: %s missed a prompt job; lead streams its experts\n", p.name.c_str());
                 continue;
             }

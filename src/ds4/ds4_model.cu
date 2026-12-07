@@ -826,6 +826,8 @@ struct Chunk {
     std::vector<int> fl_layers, fl_T;        // the device's trunk layers in order; the run's chunk sizes
     int fl_yoco = -1;                        // Run::yoco / ck / cr: what a layer's chunk streams for
     std::vector<int> fl_ck, fl_cr;
+    std::vector<int> fl_queue_rows; // [chunk][layer]: expert rows after that session's YOCO cut
+    int fl_queue_layers = 0;
     int bc_n = 0, bc_w = 0;                  // a batch's compacted bounds: bc_n regions of bc_w, by batch count
     int *bc_pin = nullptr, *bc_dev = nullptr;
     uint64_t n_batch = 0;
@@ -1091,6 +1093,8 @@ constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window p
 // blocks as each layer sees them, the window's hand-off seq
 struct WinPlan {
     bool par = false, async = false;
+    float* diagnostic_attention = nullptr;
+    bool text_only = false; // immutable paired text spans must not consult global image/token state
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
     // (a run of chunks) the chunk's rows whose states before them the layers keep: row snap_t[i] into the layers'
@@ -6614,7 +6618,11 @@ struct Model::Impl {
         // of 921 likely ones unpicked, 7 GB of 84 read for nothing; Radeon 8065S, 128 and 512 tokens - 44 of 945 and
         // 21 of 1568, the early reads 9-12% faster there)
         static const double waste = std::getenv("DS4_SPEC_WASTE") ? std::atof(std::getenv("DS4_SPEC_WASTE")) : 0.2;
-        const bool early = c.it_spec < 2u * (uint64_t) c.ring_n || (double) c.it_spec_unused <= waste * (double) c.it_spec;
+        // A shared queue may interleave different sessions before the same
+        // layer. Run-global prefetch waste must not change expert assignment
+        // or summation order relative to an individually fed session.
+        const bool early = !rh_pool_fixed_prefill() &&
+            (c.it_spec < 2u * (uint64_t) c.ring_n || (double) c.it_spec_unused <= waste * (double) c.it_spec);
         for (int e : l.host_list) {
             if (!early) break;
             if (rh_pool_prompt_owner(c, l, e, T) >= 0) continue;
@@ -6658,7 +6666,9 @@ struct Model::Impl {
     // long prompt's skip leaves out its early chunks' layers from Run::yoco on (kv_only there: no experts)
     bool flow_next(const Chunk& c, int k, int il, int& k2, int& il2) const {
         while (flow_next1(c, k, il, k2, il2)) {
-            if (c.fl_yoco < 0 || il2 < c.fl_yoco || k2 >= c.fl_ck[(size_t) il2]) return true;
+            if (!c.fl_queue_rows.empty()) {
+                if (fl_rows(c, k2, il2) > 0) return true;
+            } else if (c.fl_yoco < 0 || il2 < c.fl_yoco || k2 >= c.fl_ck[(size_t) il2]) return true;
             k = k2;
             il = il2;
         }
@@ -6668,6 +6678,7 @@ struct Model::Impl {
     // yoco layer on)
     static int fl_rows(const Chunk& c, int k, int il) {
         const int T = c.fl_T[(size_t) k];
+        if (!c.fl_queue_rows.empty()) return c.fl_queue_rows[(size_t) k * c.fl_queue_layers + il];
         return c.fl_yoco >= 0 && il >= c.fl_yoco && k == c.fl_ck[(size_t) il] ? T - c.fl_cr[(size_t) il] : T;
     }
     bool flow_next1(const Chunk& c, int k, int il, int& k2, int& il2) const {
@@ -10311,13 +10322,16 @@ struct Model::Impl {
         q.toks.clear();
         q.ctoks.clear();
     }
-    // the layers' and sources' buffers: conversation s's (mtp_only: the drafter's blocks' rings alone)
-    void seq_point(int s, bool mtp_only = false) {
+    // Only a head's own layer-member pointers and cache-column entries change.
+    // Future mixed-session chunk workers must use this device-local operation,
+    // not seq_bind(), which moves global tokens/checkpoints and repoints every
+    // head while other stages may still be submitting a different session.
+    void seq_point_device(int s, int device, bool mtp_only = false) {
         const SeqState& q = sqs[(size_t) s];
-        sq_pt = s;   // (abliteration: a pass of one conversation goes by this one's setting)
         for (size_t i = mtp_only ? (size_t) g.nl : 0; i < L.size(); ++i)
             for (int m = 0; m < L[i].nm; ++m) {
                 Layer& l = member(L[i], m);
+                if (l.dev != device) continue;
                 const size_t k = (size_t) sq_base[i] + (size_t) m;
                 l.win = q.win[k];
                 l.c_kv = q.c_kv[k];
@@ -10325,10 +10339,16 @@ struct Model::Impl {
             }
         if (mtp_only) return;
         for (size_t j = 0; j < srcs.size(); ++j)
-            for (size_t di = 0; di < devs.size(); ++di) {
-                srcs[j].ckv[di] = q.ckv[j][di];
-                srcs[j].ik[di] = q.ik[j][di];
-            }
+        {
+            srcs[j].ckv[(size_t) device] = q.ckv[j][(size_t) device];
+            srcs[j].ik[(size_t) device] = q.ik[j][(size_t) device];
+        }
+    }
+    // the layers' and sources' buffers: conversation s's (mtp_only: the drafter's blocks' rings alone)
+    void seq_point(int s, bool mtp_only = false) {
+        sq_pt = s;
+        for (size_t di = 0; di < devs.size(); ++di)
+            seq_point_device(s, (int) di, mtp_only);
     }
     void seq_bind(int s) {
         if (sqs.empty() || s == sq_bound || s < 0 || s >= (int) sqs.size()) return;
@@ -11420,9 +11440,10 @@ struct Model::Impl {
         eg_pre.reset();
     }
     // the chunked prompt path: rows of Engram layer `only` into dst, now (a helper thread, a chunk ahead)
-    void engram_rows(int64_t p0, int T, int only, uint8_t* dst, bool account = true) {
+    void engram_rows(int64_t p0, int T, int only, uint8_t* dst, bool account = true,
+                     const int32_t* session_tokens = nullptr) {
         EgBatch b;
-        eg_issue(p0, T, only, dst, b, account);
+        eg_issue(p0, T, only, dst, b, account, true, false, nullptr, session_tokens);
         eg_finish(b, account);
     }
 
@@ -17559,8 +17580,9 @@ struct Model::Impl {
     // and each block's wkv / kv_norm / rope / FP8, for the positions the trunk kept.  draft() runs the block [y, noise x
     // (block - 1)] at positions pos .. through the blocks (each query attending to the ring and to the whole block),
     // the trunk's head, the markov bias token by token (greedy) and the confidence head.
-    bool seed_drafter(int64_t p0, int n, int row0, std::string& err) {
+    bool seed_drafter(int64_t p0, int n, int row0, std::string& err, const float* session_taps = nullptr) {
         if (g.n_mtp == 0 || n <= 0) return true;
+        const float* taps = session_taps != nullptr ? session_taps : h_taps;
         if (n > kWin * kPicks) {
             err = "seeding the drafter with " + std::to_string(n) + " rows";
             return false;
@@ -17573,7 +17595,7 @@ struct Model::Impl {
             }
             const int64_t hdr[4] = {'S', p0, n, (int64_t) nt * D};
             std::fwrite(hdr, 8, 4, dump_d);
-            std::fwrite(h_taps + (size_t) row0 * nt * D, 4, (size_t) n * nt * D, dump_d);
+            std::fwrite(taps + (size_t) row0 * nt * D, 4, (size_t) n * nt * D, dump_d);
             std::fflush(dump_d);
         }
         // each block device (DS4_DRAFT_DEV: more than one) projects the taps itself - main_proj / main_norm are on every
@@ -17590,7 +17612,7 @@ struct Model::Impl {
                 }
                 for (int a = 0; a < n; a += kWin) {   // (a chunk's last 128 rows: 16 a GEMV)
                     const int na = std::min(kWin, n - a);
-                    CK(cudaMemcpyAsync(d.xe, h_taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
+                    CK(cudaMemcpyAsync(d.xe, taps + (size_t) (row0 + a) * nt * D, (size_t) na * nt * D * 4,
                                        cudaMemcpyHostToDevice, d.st));
                     if (!mv(d, {job(d.d_proj, d.xe, d.ed + (size_t) a * D, na, (size_t) nt * D, D)}, err)) return false;
                 }
@@ -19076,6 +19098,10 @@ struct Model::Impl {
             chunk_allreduce(d, c, ab, mi, T * D, s);
         ablate(d, c.acc, T, wp, s);
         hc_post_inplace(c.acc, c.h, c.a_post, c.a_comb, D, H, T, s);
+        if (wp.diagnostic_attention != nullptr && mi == 0)
+            CK(cudaMemcpy2DAsync(wp.diagnostic_attention, 16 * sizeof(float), c.h,
+                                 (size_t) H * D * sizeof(float), 16 * sizeof(float), (size_t) T,
+                                 cudaMemcpyDeviceToHost, s));
         prof_mark(d, 1);
         kick(s);   // (the attention submitted while the host queues the routing)
         // the MoE
@@ -19087,7 +19113,7 @@ struct Model::Impl {
         for (int r0 = 0; r0 < T; r0 += kVlRows) {   // (route()'s image bits cover kVlRows rows a call)
             const int nr = std::min(kVlRows, T - r0);
             VlBits vb;
-            const bool vl = l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
+            const bool vl = !wp.text_only && l.gate_bias_vl != nullptr && vl_bits(p0 + r0, nr, vb);
             route(c.glog + (size_t) r0 * 1024, l.gate_bias, l.n_exp, l.k_exp, nr, g.route_scale,
                   c.ridx + (size_t) r0 * kPicks, c.rw + (size_t) r0 * kPicks, s, l.gate_bias_vl, vl ? &vb : nullptr);
         }
@@ -19281,6 +19307,20 @@ struct Model::Impl {
         std::vector<int64_t> p0;
         std::vector<int> T;
         std::vector<unsigned> seq;
+        // Optional immutable session for each chunk. seq above is the global
+        // transfer fence, NOT a conversation id. Token histories remain parked
+        // and immutable until every head has joined.
+        std::vector<int> conversations;
+        std::vector<float*> session_taps;
+        std::vector<int> tap_rows;
+        float* diagnostic_rows = nullptr; // optional pinned per-token sample, [chunk][layer][phase][row][16]
+        size_t diagnostic_stride = 0;
+        std::vector<int> queue_yoco; // per chunk, rather than one global prompt's cut
+        std::vector<int> queue_first; // [chunk][layer], T means no expert rows
+        int queue_layers = 0;
+        std::function<void(int, int)> queue_progress;
+        int yoco_at(int k) const { return queue_yoco.empty() ? yoco : queue_yoco[(size_t) k]; }
+        bool paired() const { return !conversations.empty(); }
         // the positions whose states before them the layers keep, in order, each into the layers' snapshot set of its
         // index: feed_marks' restore points inside the run, then feed_mark's position before the run's last row
         std::vector<int64_t> snap_pos;
@@ -19300,9 +19340,16 @@ struct Model::Impl {
         // (yoco -1: no skip)
         int yoco = -1;
         std::vector<int> ck, cr;   // (by layer)
-        bool runs(int k, int il) const { return yoco < 0 || il <= yoco || k >= ck[(size_t) il]; }
-        bool kv_only(int k, int il) const { return yoco >= 0 && il == yoco && k < ck[(size_t) il]; }
+        bool runs(int k, int il) const {
+            if (!queue_first.empty()) return il <= yoco_at(k) || r0(k, il) < T[(size_t) k];
+            return yoco < 0 || il <= yoco || k >= ck[(size_t) il];
+        }
+        bool kv_only(int k, int il) const {
+            if (!queue_first.empty()) return il == yoco_at(k) && r0(k, il) == T[(size_t) k];
+            return yoco >= 0 && il == yoco && k < ck[(size_t) il];
+        }
         int r0(int k, int il) const {   // the first row
+            if (!queue_first.empty()) return queue_first[(size_t) k * queue_layers + il];
             return yoco >= 0 && il >= yoco && k == ck[(size_t) il] ? cr[(size_t) il] : 0;
         }
     };
@@ -19458,7 +19505,7 @@ struct Model::Impl {
         if (run.kv_only(k, il)) return layer_chunk(L0, mi, p0, T, wp, S, err, true);
         const int r0 = run.r0(k, il);
         if (r0 <= 0) return layer_chunk(L0, mi, p0, T, wp, S, err);
-        if (il == run.yoco) {
+        if (il == run.yoco_at(k)) {
             WinPlan w0 = wp;
             w0.snap_n = 0;
             if (!layer_chunk(L0, mi, p0, r0, w0, S, err, true)) return false;
@@ -19656,6 +19703,12 @@ struct Model::Impl {
             c.fl_yoco = run.yoco;
             c.fl_ck = run.ck;
             c.fl_cr = run.cr;
+            c.fl_queue_layers = run.queue_layers;
+            c.fl_queue_rows.clear();
+            if (!run.queue_first.empty())
+                for (size_t k = 0; k < run.T.size(); ++k)
+                    for (int il = 0; il < g.nl; ++il)
+                        c.fl_queue_rows.push_back(run.T[k] - run.r0((int) k, il));
             c.spec_k = c.spec_il = -1;
             c.wait_ms = 0;
             c.it_file = c.it_ram = c.it_spec = c.it_spec_unused = c.it_lc = c.it_helper = c.chk_n = 0;
@@ -19678,7 +19731,9 @@ struct Model::Impl {
                 // A group starting at the YOCO source has only KV work before the cut: no flow_layer to advance it.
                 // (A part of a prompt's run read before its cut, Model::feed_part: no chunk of it past the cut, so
                 // nothing for such a group to stream.)
-                const int il = c.fl_layers[0], k = run.yoco >= 0 && il >= run.yoco ? run.ck[(size_t) il] : 0;
+                const int il = c.fl_layers[0];
+                int k = run.yoco >= 0 && il >= run.yoco ? run.ck[(size_t) il] : 0;
+                while (k < nk && fl_rows(c, k, il) == 0) ++k;
                 if (k < nk) {
                     flow_spec(c, k, il, fl_rows(c, k, il));
                     if (!flow_pump(c, err)) return false;
@@ -19782,7 +19837,9 @@ struct Model::Impl {
                 }
             for (int li : egs) {
                 if (eg_pf != nullptr) eg_pf->wait_unit(li, k);
-                engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li, c.eg_host[sl] + (size_t) li * c.C * eg_per);
+                engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li,
+                            c.eg_host[sl] + (size_t) li * c.C * eg_per, true,
+                            run.paired() ? sqs[(size_t) run.conversations[(size_t) k]].ctoks.data() : nullptr);
                 if (eg_pf != nullptr) eg_pf->finish_unit(li, k);
                 if (li < 8) c.eg_layer_seq[sl][li].store(run.seq[(size_t) k], std::memory_order_release);   // (DS4_EG_LATE)
             }
@@ -19819,6 +19876,7 @@ struct Model::Impl {
         // it: taken here a chunk later, after this device's first layers of the next chunk, which would have waited
         // behind them on its stream (the two groups one after the other, a chunk at a time)
         std::vector<int> late;
+        unsigned previous_hand[2] = {};
         int late_k = -1;
         const auto take_late = [&] {
             if (late.empty()) return;
@@ -19830,6 +19888,18 @@ struct Model::Impl {
                 chunk_rec[(size_t) late_k].store(1, std::memory_order_release);
         };
         for (int k = 0; k < nk; ++k) {
+            // Diagnostic only: retain the paired session/token plumbing but
+            // drain the preceding chunk through the final head before starting
+            // the next. This separates state-selection errors from overlap.
+            if (run.paired() && k > 0 && std::getenv("MAYA_DS4_PAIR_SERIAL_CHECK") != nullptr)
+                while (!(chunk_rec[(size_t) k - 1].load(std::memory_order_acquire) &&
+                         cudaEventQuery(chunk_done[(size_t) k - 1]) == cudaSuccess)) {
+                    if (eg_abort.load(std::memory_order_acquire)) {
+                        err = "paired serial diagnostic: preceding chunk failed";
+                        return false;
+                    }
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
             if (run_yields) {
                 const int back = k - ((int) groups.size() + kYieldSlack);
                 if (back >= 0)
@@ -19847,6 +19917,7 @@ struct Model::Impl {
             c.at_il.store(-1, std::memory_order_relaxed);
             const int64_t p0 = run.p0[(size_t) k];
             const int T = run.T[(size_t) k], slot = k % 2;
+            if (run.paired()) seq_point_device(run.conversations[(size_t) k], di);
             const bool last_k = k + 1 == nk;
             // (DS4_EG_LATE: a run of one chunk - its Engram layers wait for their own tables' rows instead)
             const bool eg_late = !egs.empty() && eg_late_on() && nk == 1 && eg_pf == nullptr && pk.eg_layers <= 8;
@@ -19876,6 +19947,7 @@ struct Model::Impl {
             wp.win = run.seq[(size_t) k];
             wp.k = k;
             wp.eg_late = eg_late;
+            wp.text_only = run.paired();
             run.snaps(p0, T, wp);
             bool started = false, in_back = false;
             std::vector<char> got(srcs.size(), 0);
@@ -19914,7 +19986,10 @@ struct Model::Impl {
                     } else if (il == 0) {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
                         for (int t = 0; t < T; ++t)
-                            std::memcpy(c.emb_host[slot] + (size_t) t * D, emb_row(p0 + t, toks[(size_t) (p0 + t)]),
+                            std::memcpy(c.emb_host[slot] + (size_t) t * D,
+                                        run.paired()
+                                            ? embed_pinned + (size_t) sqs[(size_t) run.conversations[(size_t) k]].toks[(size_t) (p0 + t)] * D
+                                            : emb_row(p0 + t, toks[(size_t) (p0 + t)]),
                                         (size_t) D * 2);
                         CK(cudaMemcpyAsync(c.emb, c.emb_host[slot], (size_t) T * D * 2, cudaMemcpyHostToDevice, s));
                         CK(cudaEventRecord(c.emb_ev[slot], s));
@@ -19937,30 +20012,41 @@ struct Model::Impl {
                     }
                     take_src(sidx, k);
                 }
-                if (last_k && mi == 0 && g.n_mtp > 0) {   // the drafter's taps: the last chunk's last rows
+                if ((last_k || run.paired()) && mi == 0 && g.n_mtp > 0 &&
+                    (!run.paired() || run.session_taps[(size_t) k] != nullptr)) {
                     const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
                     if (it != g.d_targets.end()) {
                         const size_t j = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
-                        const int nr = std::min(T, tap_cap);
+                        const int nr = run.paired() ? run.tap_rows[(size_t) k] : std::min(T, tap_cap);
                         hc_mean(c.h + (size_t) (T - nr) * H * D, nr, H, D, d.tap, D, s);
                         if (!wait_seed(s, err)) return false;
-                        CK(cudaMemcpy2DAsync(h_taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4,
+                        float* taps = run.paired() ? run.session_taps[(size_t) k] : h_taps;
+                        CK(cudaMemcpy2DAsync(taps + j * D, nt * D * 4, d.tap, (size_t) D * 4, (size_t) D * 4,
                                              (size_t) nr, cudaMemcpyDeviceToHost, s));
                     }
                 }
                 // (a chunk before the cut, past the yoco layer: its sources' rows taken above, for the chunks after it)
                 if (!run.runs(k, il)) continue;
                 if (trace && !c.flow && tr_ev.size() == 2 + 2 * (size_t) k) tr_rec(s);
+                if (run.diagnostic_rows != nullptr)
+                    wp.diagnostic_attention = run.diagnostic_rows + ((size_t) k * g.nl + il) * 2 * run.diagnostic_stride;
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
+                if (run.diagnostic_rows != nullptr && mi == 0)
+                    CK(cudaMemcpy2DAsync(run.diagnostic_rows + (((size_t) k * g.nl + il) * 2 + 1) * run.diagnostic_stride,
+                                         16 * sizeof(float), c.h, (size_t) H * D * sizeof(float),
+                                         16 * sizeof(float), (size_t) T, cudaMemcpyDeviceToHost, s));
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 // the hand-off, once the next group took the chunk before last (the chunks it takes: past the yoco
                 // layer, those from the cut on)
                 if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {
                     const int nnext = L[(size_t) il + 1].nm;
-                    if (k >= 2 && run.runs(k - 2, il + 1))
+                    if (run.paired() && previous_hand[slot] != 0)
+                        wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, previous_hand[slot], s);
+                    else if (!run.paired() && k >= 2 && run.runs(k - 2, il + 1))
                         wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
                     xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
+                    previous_hand[slot] = wp.win;
                 }
             }
             // (a front: chunk k's rows to the part, read back on this stream, sent by the sender thread)
@@ -21427,7 +21513,8 @@ struct Model::Impl {
     // a shared start), each kept from what the layers kept of it on the way - as mark() at that position would keep it
     bool forward_chunks(const int* tk, int n, int logits_rows, std::string& err, int snap_slot = -1,
                         const FeedPlan* whole = nullptr, int k0 = 0, int k1 = 0, int after = 0,
-                        const std::vector<std::pair<int64_t, bool>>* inner = nullptr) {
+                        const std::vector<std::pair<int64_t, bool>>* inner = nullptr,
+                        const Run* paired_run = nullptr) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -21443,17 +21530,22 @@ struct Model::Impl {
             return false;
         }
         if (n < 1) return true;
-        if (pos + n > o.max_context) {
+        if (paired_run == nullptr && pos + n > o.max_context) {
             err = "the context is full";
             return false;
         }
-        for (int t = 0; t < n; ++t)
+        for (int t = 0; paired_run == nullptr && t < n; ++t)
             if (tk[t] < 0 || tk[t] >= g.vocab) {
                 err = "token " + std::to_string(tk[t]) + " out of range";
                 return false;
             }
         FeedPlan own;
-        if (whole == nullptr && part_plan_force != nullptr) {   // (a part server: the front's plan)
+        if (paired_run != nullptr) {
+            int end = 0;
+            for (int rows : paired_run->T) { end += rows; own.ends.push_back(end); }
+            k0 = 0;
+            k1 = (int) own.ends.size();
+        } else if (whole == nullptr && part_plan_force != nullptr) {   // (a part server: the front's plan)
             own = *part_plan_force;
             k0 = 0;
             k1 = (int) own.ends.size();
@@ -21479,6 +21571,28 @@ struct Model::Impl {
             run.T.push_back(fp.ends[(size_t) k] - b0);
             run.seq.push_back(++win_seq);
         }
+        if (paired_run != nullptr) {
+            // Keep the globally allocated fence sequence; absolute positions
+            // and conversation identity come from the immutable paired plan.
+            run.p0 = paired_run->p0;
+            run.conversations = paired_run->conversations;
+            run.session_taps = paired_run->session_taps;
+            run.tap_rows = paired_run->tap_rows;
+            run.queue_yoco = paired_run->queue_yoco;
+            run.queue_first = paired_run->queue_first;
+            run.queue_layers = paired_run->queue_layers;
+            run.queue_progress = paired_run->queue_progress;
+        }
+        struct DiagnosticRows {
+            float* p = nullptr;
+            ~DiagnosticRows() { if (p != nullptr) cudaFreeHost(p); }
+        } diagnostic_rows;
+        if (std::getenv("MAYA_DS4_PAIR_LAYER_CHECK") != nullptr) {
+            run.diagnostic_stride = (size_t) per * 16;
+            const size_t bytes = run.T.size() * g.nl * 2 * run.diagnostic_stride * sizeof(float);
+            CK(cudaHostAlloc((void**) &diagnostic_rows.p, bytes, cudaHostAllocPortable));
+            run.diagnostic_rows = diagnostic_rows.p;
+        }
         // (a part: the chunks before the cut skip as the whole run's do, the cut's chunk is cut where it is; past it
         //  no skip)
         if (fp.skip >= 0) {   // (each layer's cut, from the skip's first layer on)
@@ -21498,7 +21612,7 @@ struct Model::Impl {
         }
         logits_all = logits_rows > kWin;
         if (logits_all) chunk_logits.resize((size_t) n * g.vocab);
-        for (int t = 0; t < n; ++t) {
+        for (int t = 0; paired_run == nullptr && t < n; ++t) {
             toks.push_back(tk[t]);
             ctoks.push_back(ctok(pos + t, tk[t]));
         }
@@ -21568,7 +21682,7 @@ struct Model::Impl {
         }
         prof_chunk = prof_on;
         hprof_last = 0;
-        const bool lm = lm_begin(run);
+        const bool lm = paired_run == nullptr && lm_begin(run);
         struct LmEnd {   // (every way out: its host memory freed once the device is done with it)
             Impl* p;
             bool on;
@@ -21583,7 +21697,7 @@ struct Model::Impl {
                                       std::max(0, std::atoi(std::getenv("DS4_EG_ZONE_KB"))) : 0;
         static const int eg_prefetch_chunks = std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS") ?
                                               std::max(-1, std::atoi(std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS"))) : -1;
-        if (eg_prefetch_on && devs.size() == 1 && eg_cache.capacity() > 0) {
+        if (paired_run == nullptr && eg_prefetch_on && devs.size() == 1 && eg_cache.capacity() > 0) {
             std::vector<std::pair<int, int>> units;
             size_t lookups = 0;
             const size_t cols = (size_t) (pk.eg_ngram - 1) * pk.eg_heads;
@@ -21679,7 +21793,7 @@ struct Model::Impl {
             halt_seen = -1;
         }
         bool halting = false, stopping = false;
-        run_yields = yield_to != nullptr && !lm && !logits_all;
+        run_yields = paired_run == nullptr && yield_to != nullptr && !lm && !logits_all;
         eg_abort.store(false);
         if (prefetch) prefetch->start();
         // (DS4_FLOW_HELPER_CHECK: the load's first N runs)
@@ -21722,13 +21836,14 @@ struct Model::Impl {
         if (ahead_next) eg_ahead_start(*whole, tk - x0, k1);
         main_at.store("a run of chunks: waiting for the devices", std::memory_order_relaxed);
         size_t reported = 0;
+        std::vector<int> queue_reported(sqs.size(), 0);
         for (;;) {
             bool all = true;
             for (auto& w : workers) all = all && w->idle();
             // a Stop, or a yield (a chunk run layer by layer has no chunk to end at; every row's logits: tests): the
             // devices end the run early
             const bool stop = !all && !stopping && cancel && cancel();
-            const bool yield = !all && !halting && !lm && !logits_all && yield_to && yield_to();
+            const bool yield = paired_run == nullptr && !all && !halting && !lm && !logits_all && yield_to && yield_to();
             if (stop || yield) {
                 stopping = stopping || stop;
                 yielding.store(!stopping, std::memory_order_release);
@@ -21738,10 +21853,17 @@ struct Model::Impl {
                 halt.store(true, std::memory_order_release);
                 if (eg_pf != nullptr) eg_pf->wake();
             }
-            if (progress && lm) {   // (layer-major: the share of the layers every chunk went through)
+            if (run.paired() && run.queue_progress) {
+                while (reported < run.T.size() && chunk_rec[reported].load(std::memory_order_acquire) &&
+                       cudaEventQuery(chunk_done[reported]) == cudaSuccess) {
+                    const int seq = run.conversations[reported];
+                    queue_reported[(size_t) seq] += run.T[reported++];
+                    run.queue_progress(seq, queue_reported[(size_t) seq]);
+                }
+            } else if (paired_run == nullptr && progress && lm) {   // (layer-major: the share of the layers every chunk went through)
                 const int nd = lm_layers.load(std::memory_order_acquire);
                 if (nd > 0 && nd < g.nl) progress((int64_t) n * nd / g.nl);
-            } else if (progress) {   // chunks through every layer (the last layer's device past their event)
+            } else if (paired_run == nullptr && progress) {   // chunks through every layer (the last layer's device past their event)
                 while (reported < run.T.size() && chunk_rec[reported].load(std::memory_order_acquire) &&
                        cudaEventQuery(chunk_done[reported]) == cudaSuccess)
                     ++reported;
@@ -21898,6 +22020,29 @@ struct Model::Impl {
             }
         flow_check_now = false;
         rh_pool_prompt_report();
+        if (run.diagnostic_rows != nullptr) {
+            for (Dev& dv : devs) {
+                cudaSetDevice(dv.id);
+                CK(cudaStreamSynchronize(dv.st));
+            }
+            for (size_t k = 0; k < run.T.size(); ++k)
+                for (int il = 0; il < g.nl; ++il)
+                for (int phase = 0; phase < 2; ++phase) {
+                    const auto* bytes = reinterpret_cast<const uint8_t*>(
+                        run.diagnostic_rows + ((k * g.nl + il) * 2 + phase) * run.diagnostic_stride);
+                    uint64_t hash = 14695981039346656037ULL;
+                    for (size_t b = 0; b < (size_t) run.T[k] * 16 * sizeof(float); ++b)
+                        hash = (hash ^ bytes[b]) * 1099511628211ULL;
+                    std::fprintf(stderr, "ds4 pair layer: paired=%d k=%zu rows=%d layer=%d phase=%d hash=%016llx\n",
+                                 run.paired(), k, run.T[k], il, phase, (unsigned long long) hash);
+                }
+        }
+        // Paired prefill owns per-conversation commits and DSpark seeding.
+        // Never advance the globally bound position by the combined row count.
+        if (paired_run != nullptr) {
+            if (settle) settle_learn();
+            return true;
+        }
         // (the picks' spread for pick_path: the CPU-lane experts this run picked - a prompt's own run, not a part, nor
         //  one a yield ended)
         if (pm.on && run.T.size() == 1 && whole == nullptr && took == n) {
@@ -23443,6 +23588,168 @@ struct Model::Impl {
         return step_runs(sv, tp, lens, T, false, err);
     }
 
+    int paired_chunk_limit() const {
+        const char* enabled = std::getenv("MAYA_DS4_CONCURRENT_PREFILL_CHUNKS");
+        if (enabled == nullptr || std::strcmp(enabled, "1") != 0 || chunk <= kWin ||
+            sqs.size() != 2 || part_srv || part_link()) return 0;
+        // The first chunk executor supports a straight, whole-layer pipeline.
+        // Backtracking splits and TP need additional per-session acknowledgments.
+        for (const Layer& l : L)
+            if (l.nm != 1 || l.back) return 0;
+        for (bool on : abl_on)
+            if (on) return 0; // abliteration still uses global sq_pt
+        return chunk;
+    }
+
+    int prefill_queue_budget() const {
+        return paired_chunk_limit() > 0 ? chunk * std::max(2, (int) groups.size() * 2) : 0;
+    }
+
+    bool prefill_queue_chunks(const std::vector<PrefillInput>& inputs, std::string& err,
+                             const std::function<void(int, int)>& progress) {
+        const int limit = paired_chunk_limit();
+        if (limit <= 0 || inputs.empty() || inputs.size() > sqs.size()) {
+            err = "shared chunk prefill is unavailable for this model placement";
+            return false;
+        }
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const auto& in = inputs[i];
+            if (in.seq < 0 || in.seq >= (int) sqs.size() || in.tokens == nullptr ||
+                in.rows <= 0 || in.rows > prefill_queue_budget() || in.after < 0 ||
+                seq_pos(in.seq) > o.max_context - in.rows ||
+                in.after > o.max_context - seq_pos(in.seq) - in.rows) {
+                err = "invalid shared chunk prefill span";
+                return false;
+            }
+            for (size_t j = 0; j < i; ++j)
+                if (inputs[j].seq == in.seq) {
+                    err = "duplicate session in prefill queue submission";
+                    return false;
+                }
+            for (int t = 0; t < in.rows; ++t)
+                if (in.tokens[t] < 0 || in.tokens[t] >= g.vocab) {
+                    err = "invalid shared chunk prefill token";
+                    return false;
+                }
+        }
+        // Use the ordinary planner for each session, including the not-yet-
+        // offered suffix. Only the execution order is shared, never its YOCO cut.
+        const int bound = sq_bound;
+        std::vector<FeedPlan> plans(inputs.size());
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            seq_bind(inputs[i].seq);
+            plan_chunks(inputs[i].rows, 0, plans[i], inputs[i].after);
+        }
+        seq_bind(bound);
+        // The run and all token histories are immutable while head threads
+        // execute. Every exit restores the original global binding.
+        seq_park();
+        struct Restore {
+            Impl* p;
+            ~Restore() { p->seq_point(p->sq_bound); p->seq_unpark(); }
+        } restore{this};
+        Run run;
+        run.queue_layers = g.nl;
+        run.queue_progress = progress;
+        struct Taps {
+            Impl* owner;
+            float* p[2] = {};
+            ~Taps() {
+                for (Dev& d : owner->devs) {
+                    cudaSetDevice(d.id);
+                    cudaStreamSynchronize(d.st);
+                }
+                for (float* v : p) if (v != nullptr) cudaFreeHost(v);
+            }
+        } taps{this};
+        const size_t tap_bytes = (size_t) tap_cap * g.d_targets.size() * g.dim * sizeof(float);
+        int total = 0;
+        std::vector<int> seed_rows(inputs.size(), 0);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            if (g.n_mtp > 0) {
+                const cudaError_t result = cudaHostAlloc((void**) &taps.p[i], tap_bytes, cudaHostAllocPortable);
+                if (result != cudaSuccess) {
+                    err = std::string("paired prefill taps: ") + cudaGetErrorString(result);
+                    return false;
+                }
+            }
+            const auto& in = inputs[i];
+            SeqState& q = sqs[(size_t) in.seq];
+            q.slot_held = false;
+            for (int t = 0; t < in.rows; ++t) {
+                q.toks.push_back(in.tokens[t]);
+                q.ctoks.push_back(in.tokens[t] < pk.eg_vocab ? pk.eg_map[(size_t) in.tokens[t]] : 0);
+            }
+            total += in.rows;
+        }
+        // One FIFO consumed by every head. A ready session contributes its next
+        // chunk and rejoins the tail; unequal lengths and single-session queues
+        // require no special pairing or separate head pipelines.
+        std::deque<size_t> ready;
+        std::vector<size_t> next(inputs.size(), 0);
+        for (size_t i = 0; i < inputs.size(); ++i) ready.push_back(i);
+        while (!ready.empty()) {
+            const size_t i = ready.front();
+            ready.pop_front();
+            const FeedPlan& fp = plans[i];
+            const int k = (int) next[i]++;
+            const int start = k > 0 ? fp.ends[(size_t) k - 1] : 0;
+            const int rows = fp.ends[(size_t) k] - start;
+            run.p0.push_back(sqs[(size_t) inputs[i].seq].pos + start);
+            run.T.push_back(rows);
+            run.conversations.push_back(inputs[i].seq);
+            run.queue_yoco.push_back(fp.skip);
+            int tap_first = 0;
+            for (int il = 0; il < g.nl; ++il) {
+                int first = 0;
+                if (fp.skip >= 0 && il >= fp.skip) {
+                    int ck = 0, cr = 0;
+                    plan_cut(fp, il, ck, cr);
+                    first = k < ck ? rows : k == ck ? cr : 0;
+                }
+                run.queue_first.push_back(first);
+                if (std::find(g.d_targets.begin(), g.d_targets.end(), il) != g.d_targets.end())
+                    tap_first = std::max(tap_first, first);
+            }
+            const bool last = next[i] == fp.ends.size();
+            const int nr = last ? std::min(rows - tap_first, tap_cap) : 0;
+            run.tap_rows.push_back(nr);
+            run.session_taps.push_back(nr > 0 ? taps.p[i] : nullptr);
+            if (last) seed_rows[i] = nr;
+            else ready.push_back(i);
+        }
+        if (!forward_chunks(nullptr, total, 0, err, -1,
+                            nullptr, 0, 0, 0, nullptr, &run)) return false;
+        // Join GPU work before publishing positions or reading captured taps.
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            CK(cudaStreamSynchronize(d.st));
+        }
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            SeqState& q = sqs[(size_t) inputs[i].seq];
+            q.pos += inputs[i].rows;
+            const int nr = seed_rows[i];
+            seq_point(inputs[i].seq, true);
+            if (!seed_drafter(q.pos - nr, nr, 0, err, taps.p[i])) return false;
+            // The next seed must not overwrite shared drafter scratch while
+            // the preceding session still consumes it or its host tap buffer.
+            for (Dev& d : devs) {
+                cudaSetDevice(d.id);
+                CK(cudaStreamSynchronize(d.st));
+            }
+        }
+        st.tokens += total;
+        cache_tick(total);
+        std::fprintf(stderr, "ds4: shared prefill queue committed sessions=%zu chunks=%zu rows=%d\n",
+                     inputs.size(), run.T.size(), total);
+        return true;
+    }
+
+    bool prefill_pair_chunks(const int* sv, const int* const* tokens, const int* lengths, std::string& err) {
+        return prefill_queue_chunks({{sv[0], tokens[0], lengths[0], 0},
+                                    {sv[1], tokens[1], lengths[1], 0}}, err, {});
+    }
+
     // a multi step's verify windows (step_runs with drafts): each one's conversation, rows, first position, snapshot
     struct MRun {
         int seq = 0, r0 = 0, n = 0;
@@ -24359,6 +24666,34 @@ bool Model::step_multi(const int* seqs, const int* tokens, int n, std::string& e
 int Model::sample_multi(int row, float t, float tp, int tk, float mp, uint64_t seed, uint64_t counter) {
     return p_->sample_multi(row, t, tp, tk, mp, seed, counter);
 }
+int Model::prefill_multi_max() const {
+    const int limit = p_->paired_chunk_limit();
+    return limit > 0 ? limit : kWin / 2;
+}
+int Model::prefill_queue_budget() const { return p_->prefill_queue_budget(); }
+bool Model::prefill_queue(const std::vector<PrefillInput>& inputs, std::string& err,
+                          const std::function<void(int, int)>& progress) {
+    return p_->prefill_queue_chunks(inputs, err, progress);
+}
+bool Model::prefill_multi(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
+    if (n != 2 || seqs == nullptr || toks == nullptr || lens == nullptr) {
+        err = "concurrent prefill requires two distinct prompt spans";
+        return false;
+    }
+    if (p_->paired_chunk_limit() > 0 && toks[0] != nullptr && toks[1] != nullptr &&
+        (lens[0] > kWin / 2 || lens[1] > kWin / 2))
+        return p_->prefill_pair_chunks(seqs, toks, lens, err);
+    int total = 0;
+    for (int i = 0; i < n; ++i) {
+        if (!toks[i] || lens[i] <= 0 || lens[i] > kWin - total) {
+            err = "concurrent prefill exceeds the mixed-session row capacity";
+            return false;
+        }
+        total += lens[i];
+    }
+    return p_->step_runs(seqs, toks, lens, n, false, err);
+}
+
 bool Model::step_multi_spec(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
     return p_->step_runs(seqs, toks, lens, n, true, err);
 }
