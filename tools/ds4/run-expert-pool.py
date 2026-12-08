@@ -41,6 +41,12 @@ def main():
                    help="batch text prefill spans from both conversation slots; compatible with DSpark")
     p.add_argument("--concurrent-prefill-chunks", action="store_true",
                    help="shared session-tagged chunk queue (implies --concurrent-prefill; straight layer splits only)")
+    p.add_argument("--continuous-batching", action="store_true",
+                   help="mix decode/DSpark and prompt tokens in one pass (16 rows by default); implies shared chunk queue")
+    p.add_argument("--continuous-prefill-rows", type=int, default=15,
+                    help="prompt-row budget per continuous batch; >15 enables experimental chunk mixed attention")
+    p.add_argument("--continuous-stable-chunk", action="store_true",
+                   help="use controlled chunk arithmetic; requires continuous batching and >15 prompt rows")
     p.add_argument("--port", type=int, default=8090)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--dspark", choices=("on", "none"), default="none")
@@ -74,10 +80,18 @@ def main():
             p.error(f"each helper must be a distinct detected T10 ordinal; detected: {list(detected)}")
     if not 1 <= len(heads) <= MAX_HIP_HEADS or len(set(heads)) != len(heads) or min(heads) < 0:
         p.error(f"select up to {MAX_HIP_HEADS} distinct nonnegative HIP ordinals")
+    if a.continuous_batching:
+        a.concurrent_prefill_chunks = True
     if a.concurrent_prefill_chunks:
         a.concurrent_prefill = True
     if a.concurrent_prefill and a.parallel != 2:
         p.error("--concurrent-prefill requires --parallel 2")
+    if a.continuous_prefill_rows < 1:
+        p.error("--continuous-prefill-rows must be positive")
+    if a.continuous_stable_chunk:
+        if not a.continuous_batching or a.continuous_prefill_rows <= 15:
+            p.error("--continuous-stable-chunk requires --continuous-batching and --continuous-prefill-rows >15")
+        a.decode_only = True
     if len(heads) > 1 and a.kv_dir is not None:
         p.error("use a fresh state without --kv-dir for the experimental multi-head layout")
     with socket.socket() as sock:
@@ -98,7 +112,8 @@ def main():
                 "DS4_RHELPER_POOL_SWAP", "DS4_RHELPER_POOL_PIN_OUT", "DS4_RHELPER_POOL_LEADS",
                 "DS4_CONCURRENT_PREFILL", "MAYA_DS4_CONCURRENT_PREFILL",
                 "MAYA_DS4_CONCURRENT_PREFILL_CHUNKS", "DS4_CONCURRENT_PREFILL_CHUNKS",
-                "MAYA_DS4_PREFILL_FIXED_HELPERS"):
+                "MAYA_DS4_PREFILL_FIXED_HELPERS", "MAYA_DS4_CONTINUOUS_BATCH",
+                "MAYA_DS4_CONTINUOUS_PREFILL_ROWS"):
         clean.pop(key, None)
     front_env = dict(ROCR_VISIBLE_DEVICES="GPU-02b51d3f1d81e016", DS4_BORROW="0", MAYA_DS4_SLOT_KEEP="0",
                      DS4_LANE_CAL=str(state / "front-lane.txt"), MAYA_DS4_LATE_FILE="none",
@@ -110,6 +125,15 @@ def main():
     if a.concurrent_prefill_chunks:
         front_env["MAYA_DS4_CONCURRENT_PREFILL_CHUNKS"] = "1"
         front_env["MAYA_DS4_PREFILL_FIXED_HELPERS"] = "1"
+    if a.continuous_batching:
+        front_env["MAYA_DS4_CONTINUOUS_BATCH"] = "1"
+        front_env["MAYA_DS4_CONTINUOUS_PREFILL_ROWS"] = str(a.continuous_prefill_rows)
+    if a.continuous_stable_chunk:
+        front_env.update(MAYA_DS4_CHUNK_NATIVE_HC_CHECK="1",
+                         MAYA_DS4_CHUNK_SPLIT_PROJECT_CHECK="1",
+                         MAYA_DS4_CHUNK_EXACT_SUM_CHECK="1",
+                         DS4_LT="0", MAYA_DS4_NO_TC="1", MAYA_DS4_NO_LIGHT="1",
+                         MAYA_DS4_EXPERT_MMQ="0", MAYA_DS4_PREFILL_FUSED="0")
     kv_lock = None
     if a.kv_dir is not None:
         kv_dir = a.kv_dir.resolve()

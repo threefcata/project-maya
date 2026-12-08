@@ -31,6 +31,7 @@
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
+#include "ds4_continuous_check.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/core/vram_mark.hpp"
@@ -2206,6 +2207,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const char* v = read_env("MAYA_DS4_CONCURRENT_PREFILL");
             return v != nullptr && std::strcmp(v, "1") == 0;
         }();
+        const bool continuous_batching = [&] {
+            const char* v = read_env("MAYA_DS4_CONTINUOUS_BATCH");
+            return v != nullptr && std::strcmp(v, "1") == 0;
+        }();
+        if (continuous_batching)
+            std::fprintf(stderr, "maya ds4 serve: continuous batching enabled: decode/DSpark and known prompt rows share a pass (prompt budget %d rows, verify capacity %d rows)\n",
+                         m.continuous_prompt_capacity(1), m.verify_max());
         if (concurrent_prefill)
             std::fprintf(stderr, "maya ds4 serve: concurrent text prefill enabled; at most %d rows per session per pass, with per-session DSpark state\n",
                          m.prefill_multi_max());
@@ -2431,6 +2439,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 beat();
             }
         };
+        uint64_t continuous_batches = 0;
+        const auto continuous_prompt = [&]() -> Act* {
+            if (!continuous_batching || !read_pieces || read_line.empty()) return nullptr;
+            for (const auto& a : acts)
+                if (!a->reading && !a->done && !a->P.pics.empty()) return nullptr;
+            Act* a = read_line.front();
+            if (a->done || !a->reading || in.stopped(a->r.rid) || !a->P.pics.empty()) return nullptr;
+            size_t end = a->r.ids.size() - 1;
+            if (a->P.next_cut < a->P.cuts.size())
+                end = std::min(end, (size_t) a->P.cuts[a->P.next_cut].pos);
+            return end > a->P.done + 1 ? a : nullptr;
+        };
         // each running request writes its next token; those whose next one the model must make go below (with
         // several running, a round's tokens all at once: every one then needs the model in the same step, so
         // their rounds go through it together)
@@ -2507,6 +2527,90 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 m.set_logprobs(a.r.logprobs, closing ? a.r.think_end : -1);
                 int off = 0, acc = 0;
                 const bool try_spec = (a.r.spec < 0 ? spec : a.r.spec != 0) && !a.cool;
+                Act* prompt = continuous_prompt();
+                if (prompt != nullptr && prompt->seq != a.seq && a.P.pics.empty()) {
+                    // This is ONE model pass containing both requests, not a
+                    // decode pass inserted between separate prompt pieces.
+                    const double mixed_start = now_ms();
+                    std::vector<int> drafts;
+                    std::vector<float> confidence;
+                    const int max_drafts = std::max(0, std::min(room - 1, m.verify_max() - 2));
+                    const float floor = a.r.conf >= 0 ? a.r.conf : conf_min;
+                    const float cumulative = a.r.cum >= 0 ? a.r.cum : dspark_cum_default();
+                    bool ok = true;
+                    if (try_spec && !closing && max_drafts > 0 && m.has_drafter())
+                        ok = m.draft(a.tok, drafts, confidence, err, a.r.temperature, a.r.top_p,
+                                     a.r.top_k, a.r.min_p, a.r.seed, a.counter, max_drafts, floor, cumulative);
+                    // Preserve the usual confidence/product cut even on a
+                    // backend whose drafter materializes the complete block.
+                    float product = 1.0f;
+                    size_t keep = 0;
+                    while (keep < drafts.size() && keep < confidence.size() && (int) keep < max_drafts &&
+                           confidence[keep] >= floor && (product *= confidence[keep]) >= cumulative) ++keep;
+                    drafts.resize(keep);
+                    std::vector<int> window{a.tok};
+                    window.insert(window.end(), drafts.begin(), drafts.end());
+                    size_t end = prompt->r.ids.size() - 1;
+                    if (prompt->P.next_cut < prompt->P.cuts.size())
+                        end = std::min(end, (size_t) prompt->P.cuts[prompt->P.next_cut].pos);
+                    const int rows = (int) std::min((size_t) m.continuous_prompt_capacity((int) window.size()),
+                                                   end - prompt->P.done - 1);
+                    if (ok)
+                        ok = m.step_continuous(a.seq, window.data(), (int) window.size(),
+                                               prompt->seq, prompt->r.ids.data() + prompt->P.done, rows,
+                                               !drafts.empty(), err);
+                    int next = -1;
+                    if (ok && !drafts.empty())
+                        ok = m.verify_multi(0, drafts, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p,
+                                            a.r.seed, a.counter, acc, next, err);
+                    else if (ok)
+                        next = m.sample_multi(0, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p,
+                                              a.r.seed, a.counter);
+                    ok = ok && next >= 0;
+                    if (!ok) {
+                        fault_why = err.empty() ? "continuous batch sampling failed" : err;
+                        a.finish = "cancel";
+                        a.done = true;
+                        bind(prompt->seq);
+                        m.reset();
+                        held.clear();
+                        std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n",
+                                    prompt->r.rid, fault_why.c_str(), prompt->r.rid, prompt->r.ids.size());
+                        prompt->ended = prompt->done = true;
+                        bind(a.seq);
+                        m.reset();
+                    } else {
+                        prompt->P.done += (size_t) rows; // all known rows commit, even if every draft is rejected
+                        if (prompt->P.tail_at >= 0)
+                            (prompt->P.done > (size_t) prompt->P.tail_at ? prompt->P.ms_tail : prompt->P.ms_main) +=
+                                now_ms() - mixed_start;
+                        if (prompt->P.done >= prompt->P.next_pp) {
+                            const double ms = now_ms() - prompt->P.t0;
+                            std::printf("PP %lld %zu %zu %.1f %.1f %zu\n", prompt->r.rid, prompt->P.done,
+                                        prompt->r.ids.size(), ms,
+                                        ms > 0 ? 1000.0 * (double) (prompt->P.done - prompt->P.from) / ms : 0.0,
+                                        prompt->P.from);
+                            prompt->P.next_pp = prompt->P.done + 64;
+                        }
+                        off = (int) drafts.size();
+                        a.counter += (unsigned long long) acc + 1;
+                        a.d_off += off;
+                        a.d_acc += acc;
+                        a.cool = try_spec && drafts.empty();
+                        a.got.assign(drafts.begin(), drafts.begin() + acc);
+                        a.got.push_back(closing ? a.r.think_end : next);
+                        std::reverse(a.got.begin(), a.got.end());
+                        if (a.r.logprobs >= 0) a.got_lp = lp_take(m, a.got.size());
+                        next_tok(a);
+                        if (++continuous_batches == 1 || continuous_batches % 128 == 0)
+                            std::fprintf(stderr, "maya ds4 serve: continuous-batch count=%llu decode_rid=%lld prompt_rid=%lld decode_rows=%zu prompt_rows=%d accepted=%d\n",
+                                         (unsigned long long) continuous_batches, a.r.rid, prompt->r.rid,
+                                         window.size(), rows, acc);
+                    }
+                    beat();
+                    std::fflush(stdout);
+                    return;
+                }
                 if (L != nullptr) L->trust_req = a.r.trust;
                 const long long lw0 = L ? L->windows : 0, lo0 = L ? L->offered : 0, la0 = L ? L->accepted : 0;
                 if (!round(m, a.tok, room, try_spec, a.r.conf >= 0 ? a.r.conf : conf_min, a.r.temperature, a.r.top_p,
@@ -2848,7 +2952,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             Act* a = read_line.front();
             read_line.pop_front();
             const bool alone = read_line.empty() && !answering;
-            if (!a->done) read_turn(*a, alone ? a->r.ids.size() : read_piece, alone);
+            const size_t piece = continuous_batching && answering
+                ? std::min(read_piece, (size_t) m.verify_max() / 2)
+                : alone ? a->r.ids.size() : read_piece;
+            if (!a->done) read_turn(*a, piece, alone);
             if (a->reading && !a->done) {   // (arrival: the prompt in front keeps its turn, the later ones wait for it)
                 if (read_pieces) read_line.push_back(a);
                 else read_line.push_front(a);
@@ -2864,7 +2971,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 turn_queued = false;
                 const bool answering = std::any_of(acts.begin(), acts.end(),
                                                    [](const std::unique_ptr<Act>& a) { return !a->reading; });
-                if (!read_line.empty() && (!answering || piece_due())) {
+                if (!read_line.empty() && (!answering || (continuous_prompt() == nullptr && piece_due()))) {
                     const double t = now_ms();
                     read_turn_next(answering);
                     if (answering) piece_ms = now_ms() - t;
@@ -3335,6 +3442,16 @@ int sampler_test(maya::ds4::Model& m, const std::vector<int>& ids, int n, unsign
 int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
     const int N = m.seq_count(), V = m.vocab();
     std::string err;
+    if (std::getenv("MAYA_DS4_CONTINUOUS_REPLAY_CHECK") != nullptr &&
+        !maya::ds4::continuous_chunk_replay_check(m, ids, err)) {
+        std::fprintf(stderr, "continuous replay check: %s\n", err.c_str());
+        return 1;
+    }
+    if (std::getenv("MAYA_DS4_CONTINUOUS_CHECK") != nullptr &&
+        !maya::ds4::continuous_check(m, ids, err)) {
+        std::fprintf(stderr, "continuous check: %s\n", err.c_str());
+        return 1;
+    }
     // Opt-in regression for committed multi-session prefill spans. Each
     // conversation reaches a different position; the next ordinary step checks
     // continuation state, including DSpark seeding by step_runs(spec=false).

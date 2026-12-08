@@ -251,6 +251,14 @@ public:
     int prefill_queue_budget() const;
     bool prefill_queue(const std::vector<PrefillInput>& inputs, std::string& err,
                        const std::function<void(int, int)>& progress = {});
+    /// Genuine continuous batch: decoder's [y, drafts] plus known prompt rows
+    /// in the SAME pass. Total rows <= verify_max(). Prompt rows always commit;
+    /// speculative decode is finalized by verify_multi(0), not by this call.
+    /// Without drafts, sample_multi(0) reads the decoder's next-token logits.
+    bool step_continuous(int decode_seq, const int* decode_tokens, int decode_rows,
+                         int prompt_seq, const int* prompt_tokens, int prompt_rows,
+                         bool speculative, std::string& err);
+    int continuous_prompt_capacity(int decode_rows) const;
 
     /// The DSpark drafter (speculative decoding): its block size (0: not loaded), drafts for the positions after `y`
     /// (y: the token at pos(), not fed yet) with their confidences, and the verification of [y, drafts]: how many of the

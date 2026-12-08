@@ -1091,10 +1091,19 @@ constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window p
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
 // mailbox seq of each layer (async: the device publishes its routing), the indexer's selection sizes and the candidate
 // blocks as each layer sees them, the window's hand-off seq
+struct ChunkSegment {
+    int seq = -1, row0 = 0, rows = 0;
+    int64_t position = 0;
+    bool decode = false, speculative = false;
+};
+
 struct WinPlan {
     bool par = false, async = false;
     float* diagnostic_attention = nullptr;
     bool text_only = false; // immutable paired text spans must not consult global image/token state
+    const std::vector<ChunkSegment>* chunk_segments = nullptr;
+    int source_slot = -1;
+    bool chunk_decode_spec = false;
     unsigned win = 0;
     int k = 0;              // (a run of chunks) the chunk's index: its hand-off slot k % 2
     // (a run of chunks) the chunk's rows whose states before them the layers keep: row snap_t[i] into the layers'
@@ -5386,6 +5395,15 @@ struct Model::Impl {
     // DS4_LANE_PARITY (a GGUF): the prompt path's experts summed exactly and in no order (moe_combine_x), and the busy
     // experts' FP16 GEMMs for the streamed ones too - an expert's part the same wherever it sits
     bool chunk_par() const { return pk.gguf && gg::lane_parity(); }
+    bool chunk_exact_sum() const {
+        // Unlike full CPU/GPU lane parity (CUDA only), this diagnostic just
+        // selects the existing integer accumulator on either GPU backend.
+        static const bool check = [] {
+            const char* v = std::getenv("MAYA_DS4_CHUNK_EXACT_SUM_CHECK");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return chunk_par() || check;
+    }
     size_t x_cap() const { return (size_t) std::max<int>(kWin, chunk + 2); }   // a window's / chunk's new source rows
     size_t chunk_hand_bytes() const {
         return (size_t) chunk * ((size_t) g.hc * g.dim * 4 + 8 * 4 + topk_stride() * 4 + cand_stride() * 4);
@@ -5413,7 +5431,9 @@ struct Model::Impl {
         }
         if (part & 2) {
             put(c.h, Z * H * D), put(c.x, Z * D), put(c.acc, Z * D), put(c.x16, Z * D), put(c.qr, Z * g.q_lora);
-            put(c.acc64, chunk_par() ? Z * D : 0);
+            put(c.acc64, chunk_exact_sum() ? Z * D : 0);
+            if (base != nullptr && chunk_exact_sum() && !chunk_par())
+                std::fprintf(stderr, "ds4: diagnostic chunk exact expert accumulator active rows=%d\n", C);
             put(c.qr16, Z * g.q_lora), put(c.kvr, Z * HD), put(c.ckr, Z * HD), put(c.cgr, Z * HD);
             put(c.latent, (Z + 2) * HD), put(c.lat16, (Z + 2) * HD), put(c.ikr, (Z + 2) * g.ix_hd);
             put(c.ext, ((size_t) g.win + Z) * HD), put(c.iw, Z * 64), put(c.topk, Z * topk_stride());
@@ -5943,6 +5963,17 @@ struct Model::Impl {
     // hc_mix over a chunk: the dots by an F32 GEMM, then the rms scale
     bool hc_mix_chunk(Dev& d, Chunk& c, const float* h, const float* fn, int T, float* mixes, std::string& err) {
         const int hcd = g.hc * g.dim, n_mix = (2 + g.hc) * g.hc;
+        // Diagnostic control: the decode kernel reduces each token independently,
+        // unlike BLAS, which may choose a different reduction for a new T.
+        // Keep opt-in; this is not a production arithmetic/performance change.
+        static const bool native_check = [] {
+            const char* v = std::getenv("MAYA_DS4_CHUNK_NATIVE_HC_CHECK");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (native_check) {
+            hc_mix(h, fn, hcd, n_mix, T, g.eps, mixes, d.st);
+            return true;
+        }
         const float one = 1.0f, zero = 0.0f;
         if (cublasSgemm(c.blas, CUBLAS_OP_T, CUBLAS_OP_N, n_mix, T, hcd, &one, fn, hcd, h, hcd, &zero, mixes, 32) !=
             CUBLAS_STATUS_SUCCESS) {
@@ -7080,7 +7111,7 @@ struct Model::Impl {
                     std::fwrite(yv.data(), 4, yv.size(), dump_y);
                     std::fflush(dump_y);
                 }
-                if (c.acc64 != nullptr && chunk_par())
+                if (c.acc64 != nullptr && chunk_exact_sum())
                     moe_combine_x(c.acc64, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
                 else
                     moe_combine(c.acc, c.y, c.pos, c.rw, T, l.k_exp, a, a + nrows, D, d.st);
@@ -18814,6 +18845,10 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, HD = g.hd, NHL = l.ahn, HQ = NHL * HD, OG = l.ogn, FF = l.ffn;
         const ArGroup& ab = groups[(size_t) L0.grp].arb;
         const float* freqs = l.ratio ? d.freqs_comp : d.freqs_win;
+        static const bool split_project_check = [] {
+            const char* v = std::getenv("MAYA_DS4_CHUNK_SPLIT_PROJECT_CHECK");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
         // Engram, in slabs of 256 tokens
         if (l.eg >= 0) {
             const int cols = (pk.eg_ngram - 1) * pk.eg_heads, ehd = pk.eg_hd;
@@ -18834,12 +18869,19 @@ struct Model::Impl {
             uint8_t* host = src.eg_host[slot] + (size_t) l.eg * c.C * per;
             CK(cudaMemcpyAsync(c.eg_rows, host, (size_t) T * per, cudaMemcpyHostToDevice, s));
             CK(cudaEventRecord(c.eg_ev[slot], s));
-            for (int s0 = 0; s0 < T; s0 += 256) {
-                const int ns = std::min(256, T - s0);
+            for (int s0 = 0; s0 < T;) {
+                int ns = std::min(256, T - s0);
+                if (split_project_check && wp.chunk_segments != nullptr)
+                    for (const auto& segment : *wp.chunk_segments)
+                        if (s0 >= segment.row0 && s0 < segment.row0 + segment.rows) {
+                            ns = std::min(ns, segment.row0 + segment.rows - s0);
+                            break;
+                        }
                 engram_dequant_tok(c.eg_rows + (size_t) s0 * per, per, cols, ns, ehd, c.eg_x, s, (int) eg_q6k[(size_t) l.eg]);
                 x3::rows_f16(c.eg_x, cols * ehd, nullptr, ns, cols * ehd, c.eg_x16, s);
                 if (!gemm(d, c, l.eg_wkv, c.eg_x16, cols * ehd, ns, c.eg_kv, (H + 1) * D, 0.0f, err)) return false;
                 engram_gate(c.h + (size_t) s0 * H * D, c.eg_kv, l.eg_w, H, D, ns, g.eps, s);
+                s0 += ns;
             }
         }
         // attention
@@ -18847,12 +18889,26 @@ struct Model::Impl {
         hc_split(c.mix, l.hca_scale, l.hca_base, H, g.sinkhorn, g.hc_eps, T, c.a_pre, c.a_post, c.a_comb, s);
         hc_pre_norm(c.h, c.pre, l.attn_norm, D, H, T, g.eps, c.x, s);
         x3::rows_f16(c.x, D, nullptr, T, D, c.x16, s);
-        if (!kv_only && (!gemm(d, c, l.wq_a, c.x16, D, T, c.qr, g.q_lora, 0.0f, err) ||
-                         !gemm(d, c, l.wkv, c.x16, D, T, c.kvr, HD, 0.0f, err)))
-            return false;
-        if (l.kv_src && !gemm(d, c, l.c_wkv, c.x16, D, T, c.ckr, HD, 0.0f, err)) return false;
-        if (l.kv_src && l.ratio > 1 && !gemm(d, c, l.c_wgate, c.x16, D, T, c.cgr, HD, 0.0f, err)) return false;
+        const auto project = [&](int row0, int rows) {
+            const uint16_t* input = c.x16 + (size_t) row0 * D;
+            if (!kv_only &&
+                (!gemm(d, c, l.wq_a, input, D, rows, c.qr + (size_t) row0 * g.q_lora, g.q_lora, 0.0f, err) ||
+                 !gemm(d, c, l.wkv, input, D, rows, c.kvr + (size_t) row0 * HD, HD, 0.0f, err)))
+                return false;
+            if (l.kv_src &&
+                !gemm(d, c, l.c_wkv, input, D, rows, c.ckr + (size_t) row0 * HD, HD, 0.0f, err)) return false;
+            if (l.kv_src && l.ratio > 1 &&
+                !gemm(d, c, l.c_wgate, input, D, rows, c.cgr + (size_t) row0 * HD, HD, 0.0f, err)) return false;
+            return true;
+        };
+        // Diagnostic only: match each session's isolated dense GEMM shape.
+        // Attention and expert execution remain unchanged.
+        if (split_project_check && wp.chunk_segments != nullptr) {
+            for (const auto& segment : *wp.chunk_segments)
+                if (!project(segment.row0, segment.rows)) return false;
+        } else if (!project(0, T)) return false;
         prof_mark(d, 4);
+        const auto attention = [&](int64_t p0, int T, const WinPlan& wp, bool kv_only) -> bool {
         const bool snap = !kv_only && wp.snap_n > 0 && mi == 0;
         if (!kv_only) {
             Finish fq;
@@ -18880,7 +18936,8 @@ struct Model::Impl {
                 CK(cudaMemcpyAsync(sw, l.win, (size_t) g.win * win_rb(), cudaMemcpyDeviceToDevice, s));
                 if (wp.snap_t[i] > 0) ext_to_ring(c.ext, sw, p0, g.win, wp.snap_t[i], HD, s, nullptr);
             }
-            ext_to_ring(c.ext, l.win, p0, g.win, T, HD, s, nullptr);
+            ext_to_ring(c.ext, l.win, p0, g.win, T, HD, s,
+                        wp.chunk_decode_spec ? l.ring_bak : nullptr);
         }
         const uint8_t* ckv = nullptr;
         const long long ss = (long long) o.max_context + 64;
@@ -18909,6 +18966,14 @@ struct Model::Impl {
                             CK(cudaMemcpyAsync(skv + (size_t) sl * HD, kv, (size_t) HD * 4, cudaMemcpyDeviceToDevice, s));
                             CK(cudaMemcpyAsync(ssc + (size_t) sl * HD, sc, (size_t) HD * 4, cudaMemcpyDeviceToDevice, s));
                         }
+                    }
+                    if (wp.chunk_decode_spec && l.c_snap != nullptr) {
+                        const size_t bytes = (size_t) R * HD * sizeof(float);
+                        CK(cudaMemcpyAsync(l.c_snap, l.c_kv, bytes, cudaMemcpyDeviceToDevice, s));
+                        CK(cudaMemcpyAsync(l.c_snap + (size_t) R * HD, l.c_score, bytes, cudaMemcpyDeviceToDevice, s));
+                        CK(cudaMemcpyAsync(l.c_rows, c.ckr, (size_t) T * HD * sizeof(float), cudaMemcpyDeviceToDevice, s));
+                        CK(cudaMemcpyAsync(l.c_rows + (size_t) kWin * HD, c.cgr,
+                                           (size_t) T * HD * sizeof(float), cudaMemcpyDeviceToDevice, s));
                     }
                     compress_win(c.ckr, c.cgr, l.c_kv, l.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, c.latent, s);
                 }
@@ -19005,7 +19070,7 @@ struct Model::Impl {
                 fc.pdst_stride = (long long) ckv_rb();
                 finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
                 if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
-                    const int slot = wp.k % 2;  // they took the chunk before last's)
+                    const int slot = wp.source_slot >= 0 ? wp.source_slot : wp.k % 2;
                     if (wp.k >= 2)
                         for (int r : sr.readers) wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
                     Xfer x;
@@ -19103,6 +19168,49 @@ struct Model::Impl {
                                  (size_t) H * D * sizeof(float), 16 * sizeof(float), (size_t) T,
                                  cudaMemcpyDeviceToHost, s));
         prof_mark(d, 1);
+        return true;
+        };
+        if (wp.chunk_segments != nullptr) {
+            for (size_t index = 0; index < wp.chunk_segments->size(); ++index) {
+                const ChunkSegment& segment = (*wp.chunk_segments)[index];
+                seq_point_device(segment.seq, l.dev);
+                struct View {
+                    std::vector<std::function<void()>> undo;
+                    ~View() { for (auto it = undo.rbegin(); it != undo.rend(); ++it) (*it)(); }
+                } view;
+                const auto shift = [&](auto*& pointer, size_t stride) {
+                    auto* saved = pointer;
+                    auto** address = &pointer;
+                    view.undo.emplace_back([address, saved] { *address = saved; });
+                    pointer += (size_t) segment.row0 * stride;
+                };
+                shift(c.h, (size_t) H * D);
+                shift(c.pre, 8);
+                shift(c.x, D);
+                shift(c.x16, D);
+                shift(c.qr, g.q_lora);
+                shift(c.qr16, g.q_lora);
+                shift(c.kvr, HD);
+                shift(c.ckr, HD);
+                shift(c.cgr, HD);
+                // hc_split pads these rows independently of the logical HC
+                // count: pre/post use eight floats, comb uses sixty-four.
+                shift(c.a_pre, 8);
+                shift(c.a_post, 8);
+                shift(c.a_comb, 64);
+                shift(c.acc, D);
+                shift(c.topk, topk_stride());
+                shift(c.cand, cand_stride());
+                WinPlan own = wp;
+                own.chunk_segments = nullptr;
+                own.source_slot = (int) index;
+                own.chunk_decode_spec = segment.speculative;
+                if (own.diagnostic_attention != nullptr)
+                    own.diagnostic_attention += (size_t) segment.row0 * 16;
+                if (!attention(segment.position, segment.rows, own, false)) return false;
+            }
+        } else if (!attention(p0, T, wp, kv_only)) return false;
+        if (kv_only) return true;
         kick(s);   // (the attention submitted while the host queues the routing)
         // the MoE
         if (!hc_mix_chunk(d, c, c.h, l.hcf_fn, T, c.mix, err)) return false;
@@ -19130,12 +19238,22 @@ struct Model::Impl {
         if (rhp && !rh_p_early(c, L0, T, n_vs, s, rh_vt, rh_sq, err)) return false;
         std::vector<RhPoolPromptJob> pool_prompt;
         // the shared expert into acc while the host waits for the bounds
-        if (!gemm(d, c, l.s1, c.x16, D, T, c.sg, FF, 0.0f, err) || !gemm(d, c, l.s3, c.x16, D, T, c.su, FF, 0.0f, err))
+        const auto shared_project = [&](const x3::Mat& weight, const uint16_t* input, int ldx,
+                                        float* output, int ldy) {
+            if (split_project_check && wp.chunk_segments != nullptr) {
+                for (const auto& segment : *wp.chunk_segments)
+                    if (!gemm(d, c, weight, input + (size_t) segment.row0 * ldx, ldx, segment.rows,
+                              output + (size_t) segment.row0 * ldy, ldy, 0.0f, err)) return false;
+                return true;
+            }
+            return gemm(d, c, weight, input, ldx, T, output, ldy, 0.0f, err);
+        };
+        if (!shared_project(l.s1, c.x16, D, c.sg, FF) || !shared_project(l.s3, c.x16, D, c.su, FF))
             return false;
         swiglu(c.sg, c.su, T * FF, g.lim, c.sg, s);
         x3::rows_f16(c.sg, FF, nullptr, T, FF, c.sh16, s);
-        if (!gemm(d, c, l.s2, c.sh16, FF, T, c.acc, D, 0.0f, err)) return false;
-        const bool xsum = c.acc64 != nullptr && chunk_par();   // (moe_combine_x's: from 0 each layer)
+        if (!shared_project(l.s2, c.sh16, FF, c.acc, D)) return false;
+        const bool xsum = c.acc64 != nullptr && chunk_exact_sum();   // (moe_combine_x's: from 0 each layer)
         if (xsum) CK(cudaMemsetAsync(c.acc64, 0, (size_t) T * D * sizeof(long long), s));
         if (pool_staged && !rh_pool_prompt_start(c, L0, T, pool_prompt, err)) return false;
         prof_mark(d, 2);
@@ -19313,6 +19431,9 @@ struct Model::Impl {
         std::vector<int> conversations;
         std::vector<float*> session_taps;
         std::vector<int> tap_rows;
+        std::vector<ChunkSegment> mixed_segments;
+        std::vector<int> mixed_tokens;
+        std::vector<float*> mixed_taps;
         float* diagnostic_rows = nullptr; // optional pinned per-token sample, [chunk][layer][phase][row][16]
         size_t diagnostic_stride = 0;
         std::vector<int> queue_yoco; // per chunk, rather than one global prompt's cut
@@ -19837,9 +19958,15 @@ struct Model::Impl {
                 }
             for (int li : egs) {
                 if (eg_pf != nullptr) eg_pf->wait_unit(li, k);
-                engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li,
-                            c.eg_host[sl] + (size_t) li * c.C * eg_per, true,
-                            run.paired() ? sqs[(size_t) run.conversations[(size_t) k]].ctoks.data() : nullptr);
+                if (!run.mixed_segments.empty()) {
+                    for (const auto& segment : run.mixed_segments)
+                        engram_rows(segment.position, segment.rows, li,
+                                    c.eg_host[sl] + ((size_t) li * c.C + segment.row0) * eg_per,
+                                    true, sqs[(size_t) segment.seq].ctoks.data());
+                } else
+                    engram_rows(run.p0[(size_t) k], run.T[(size_t) k], li,
+                                c.eg_host[sl] + (size_t) li * c.C * eg_per, true,
+                                run.paired() ? sqs[(size_t) run.conversations[(size_t) k]].ctoks.data() : nullptr);
                 if (eg_pf != nullptr) eg_pf->finish_unit(li, k);
                 if (li < 8) c.eg_layer_seq[sl][li].store(run.seq[(size_t) k], std::memory_order_release);   // (DS4_EG_LATE)
             }
@@ -19851,6 +19978,29 @@ struct Model::Impl {
         // another group's source: the rows it wrote for chunk kk into this device's copy, and the word that they are
         // taken (or that there were none)
         const auto take_src = [&](int sidx, int kk) {
+            if (!run.mixed_segments.empty()) {
+                Src& sr = srcs[(size_t) sidx];
+                for (size_t index = 0; index < run.mixed_segments.size(); ++index) {
+                    const auto& segment = run.mixed_segments[index];
+                    seq_point_device(segment.seq, di);
+                    const int64_t first = segment.position / sr.ratio;
+                    const int count = (int) ((segment.position + segment.rows) / sr.ratio - first);
+                    Xfer x;
+                    if (count > 0 && sr.ckv[(size_t) di] != nullptr) {
+                        x.src[x.n] = sr.stage((int) index);
+                        x.dst[x.n] = sr.ckv[(size_t) di] + (size_t) first * ckv_rb();
+                        x.bytes[x.n++] = (size_t) count * ckv_rb();
+                    }
+                    if (count > 0 && sr.ik[(size_t) di] != nullptr) {
+                        x.src[x.n] = sr.stage((int) index) + x_cap() * ckv_rb();
+                        x.dst[x.n] = sr.ik[(size_t) di] + (size_t) first * ik_rb();
+                        x.bytes[x.n++] = (size_t) count * ik_rb();
+                    }
+                    if (x.n > 0) xfer_get(x, sr.flag((int) index), run.seq[(size_t) kk], s);
+                    set_flag(sr.x_ack + (index * devs.size() + di) * 32, run.seq[(size_t) kk], s);
+                }
+                return;
+            }
             Src& sr = srcs[(size_t) sidx];
             const int64_t q0 = run.p0[(size_t) kk];
             const int sl = kk % 2;
@@ -19948,6 +20098,7 @@ struct Model::Impl {
             wp.k = k;
             wp.eg_late = eg_late;
             wp.text_only = run.paired();
+            if (!run.mixed_segments.empty()) wp.chunk_segments = &run.mixed_segments;
             run.snaps(p0, T, wp);
             bool started = false, in_back = false;
             std::vector<char> got(srcs.size(), 0);
@@ -19987,7 +20138,9 @@ struct Model::Impl {
                         if (k >= 2) CK(cudaEventSynchronize(c.emb_ev[slot]));
                         for (int t = 0; t < T; ++t)
                             std::memcpy(c.emb_host[slot] + (size_t) t * D,
-                                        run.paired()
+                                        !run.mixed_tokens.empty()
+                                            ? embed_pinned + (size_t) run.mixed_tokens[(size_t) t] * D
+                                            : run.paired()
                                             ? embed_pinned + (size_t) sqs[(size_t) run.conversations[(size_t) k]].toks[(size_t) (p0 + t)] * D
                                             : emb_row(p0 + t, toks[(size_t) (p0 + t)]),
                                         (size_t) D * 2);
@@ -20012,7 +20165,22 @@ struct Model::Impl {
                     }
                     take_src(sidx, k);
                 }
-                if ((last_k || run.paired()) && mi == 0 && g.n_mtp > 0 &&
+                if (!run.mixed_segments.empty() && mi == 0 && g.n_mtp > 0) {
+                    const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
+                    if (it != g.d_targets.end()) {
+                        const size_t target = (size_t) (it - g.d_targets.begin()), nt = g.d_targets.size();
+                        for (size_t index = 0; index < run.mixed_segments.size(); ++index) {
+                            const auto& segment = run.mixed_segments[index];
+                            const int nr = segment.decode ? segment.rows : std::min(segment.rows, tap_cap);
+                            hc_mean(c.h + (size_t) (segment.row0 + segment.rows - nr) * H * D,
+                                    nr, H, D, d.tap, D, s);
+                            if (!wait_seed(s, err)) return false;
+                            CK(cudaMemcpy2DAsync(run.mixed_taps[index] + target * D, nt * D * sizeof(float),
+                                                 d.tap, (size_t) D * sizeof(float), (size_t) D * sizeof(float),
+                                                 (size_t) nr, cudaMemcpyDeviceToHost, s));
+                        }
+                    }
+                } else if ((last_k || run.paired()) && mi == 0 && g.n_mtp > 0 &&
                     (!run.paired() || run.session_taps[(size_t) k] != nullptr)) {
                     const auto it = std::find(g.d_targets.begin(), g.d_targets.end(), il);
                     if (it != g.d_targets.end()) {
@@ -20073,7 +20241,7 @@ struct Model::Impl {
                         CK(cudaStreamSynchronize(s));
                     }
                 } else if (last_k && n_logits > 0) {   // (the last rows' logits, into the window path's buffers)
-                    const int t0 = T - n_logits;
+                    const int t0 = run.mixed_segments.empty() ? T - n_logits : 0;
                     hc_pre_norm(c.h + (size_t) t0 * H * D, c.pre + (size_t) t0 * 8, d.norm_w, D, H, n_logits, g.eps, d.x, s);
                     if (!head_share(d, d.mi, d.x, n_logits, err)) return false;
                 }
@@ -21582,6 +21750,9 @@ struct Model::Impl {
             run.queue_first = paired_run->queue_first;
             run.queue_layers = paired_run->queue_layers;
             run.queue_progress = paired_run->queue_progress;
+            run.mixed_segments = paired_run->mixed_segments;
+            run.mixed_tokens = paired_run->mixed_tokens;
+            run.mixed_taps = paired_run->mixed_taps;
         }
         struct DiagnosticRows {
             float* p = nullptr;
@@ -22025,6 +22196,13 @@ struct Model::Impl {
                 cudaSetDevice(dv.id);
                 CK(cudaStreamSynchronize(dv.st));
             }
+            const char* dump_path = std::getenv("MAYA_DS4_CONTINUOUS_LAYER_DUMP");
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> dump(
+                dump_path != nullptr ? std::fopen(dump_path, "ab") : nullptr, &std::fclose);
+            if (dump_path != nullptr && !dump) {
+                err = "cannot open continuous layer diagnostic dump";
+                return false;
+            }
             for (size_t k = 0; k < run.T.size(); ++k)
                 for (int il = 0; il < g.nl; ++il)
                 for (int phase = 0; phase < 2; ++phase) {
@@ -22035,6 +22213,17 @@ struct Model::Impl {
                         hash = (hash ^ bytes[b]) * 1099511628211ULL;
                     std::fprintf(stderr, "ds4 pair layer: paired=%d k=%zu rows=%d layer=%d phase=%d hash=%016llx\n",
                                  run.paired(), k, run.T[k], il, phase, (unsigned long long) hash);
+                    if (dump) {
+                        const auto write = [&](int seq, int row0, int rows, bool mixed) {
+                            const int64_t header[6] = {mixed ? 1 : 0, seq, rows, il, phase, 16};
+                            std::fwrite(header, sizeof(int64_t), 6, dump.get());
+                            std::fwrite(reinterpret_cast<const float*>(bytes) + (size_t) row0 * 16,
+                                        sizeof(float), (size_t) rows * 16, dump.get());
+                        };
+                        if (run.mixed_segments.empty()) write(sq_bound, 0, run.T[k], false);
+                        else for (const auto& segment : run.mixed_segments)
+                            write(segment.seq, segment.row0, segment.rows, true);
+                    }
                 }
         }
         // Paired prefill owns per-conversation commits and DSpark seeding.
@@ -23758,6 +23947,119 @@ struct Model::Impl {
     };
     std::vector<MRun> mruns;
 
+    // Known prompt rows in a mixed speculative batch are not proposals.
+    // Retain every row and seed their own drafter rings, leaving the decoder's
+    // separate verify window open for its sampling/rollback decision.
+    bool commit_multi_known(int index, std::string& err) {
+        if (index < 0 || index >= (int) mruns.size() || !mruns[(size_t) index].open) {
+            err = "known-row commit without an open mixed window";
+            return false;
+        }
+        MRun& r = mruns[(size_t) index];
+        r.open = false;
+        seq_park();
+        seq_point(r.seq, true);
+        const bool ok = seed_drafter(r.p0, r.n, r.r0, err);
+        seq_point(sq_bound, true);
+        seq_unpark();
+        return ok;
+    }
+
+    int continuous_prompt_capacity(int decode_rows) const {
+        const char* value = std::getenv("MAYA_DS4_CONTINUOUS_PREFILL_ROWS");
+        const int requested = value != nullptr ? std::atoi(value) : kWin - decode_rows;
+        if (requested > kWin - 1 && paired_chunk_limit() > 0)
+            return std::max(1, std::min(requested, chunk - decode_rows));
+        return std::max(1, std::min(requested, kWin - decode_rows));
+    }
+
+    bool continuous_chunk(int decode_seq, const int* decode_tokens, int decode_rows,
+                          int prompt_seq, const int* prompt_tokens, int prompt_rows,
+                          bool speculative, std::string& err) {
+        if (paired_chunk_limit() <= 0 || decode_seq == prompt_seq ||
+            decode_seq < 0 || prompt_seq < 0 || decode_seq >= (int) sqs.size() ||
+            prompt_seq >= (int) sqs.size() || decode_rows < 1 || decode_rows > kWin ||
+            prompt_rows < 1 || prompt_rows > chunk - decode_rows ||
+            seq_pos(decode_seq) > o.max_context - decode_rows ||
+            seq_pos(prompt_seq) > o.max_context - prompt_rows) {
+            err = "invalid chunk continuous batch";
+            return false;
+        }
+        if (speculative && !spec_bufs()) {
+            err = "chunk continuous batch needs decoder rollback buffers";
+            return false;
+        }
+        for (int i = 0; i < decode_rows; ++i)
+            if (decode_tokens[i] < 0 || decode_tokens[i] >= g.vocab) { err = "invalid decode token"; return false; }
+        for (int i = 0; i < prompt_rows; ++i)
+            if (prompt_tokens[i] < 0 || prompt_tokens[i] >= g.vocab) { err = "invalid prompt token"; return false; }
+        seq_park();
+        struct Restore {
+            Impl* p;
+            ~Restore() { p->seq_point(p->sq_bound); p->seq_unpark(); }
+        } restore{this};
+        struct PromptTaps {
+            Impl* p;
+            float* rows = nullptr;
+            ~PromptTaps() {
+                for (Dev& d : p->devs) {
+                    cudaSetDevice(d.id);
+                    cudaStreamSynchronize(d.st);
+                }
+                if (rows != nullptr) cudaFreeHost(rows);
+            }
+        } taps{this};
+        if (g.n_mtp > 0)
+            CK(cudaHostAlloc((void**) &taps.rows,
+                             (size_t) tap_cap * g.d_targets.size() * g.dim * sizeof(float), cudaHostAllocPortable));
+        SeqState& decode = sqs[(size_t) decode_seq];
+        SeqState& prompt = sqs[(size_t) prompt_seq];
+        const int64_t decode_at = decode.pos, prompt_at = prompt.pos;
+        Run run;
+        run.p0 = {decode_at};
+        run.T = {decode_rows + prompt_rows};
+        run.conversations = {decode_seq};
+        run.session_taps = {nullptr};
+        run.tap_rows = {0};
+        run.mixed_segments = {{decode_seq, 0, decode_rows, decode_at, true, speculative},
+                              {prompt_seq, decode_rows, prompt_rows, prompt_at, false, false}};
+        run.mixed_taps = {h_taps, taps.rows};
+        for (const auto& segment : run.mixed_segments) {
+            SeqState& q = sqs[(size_t) segment.seq];
+            const int* input = segment.decode ? decode_tokens : prompt_tokens;
+            q.slot_held = false;
+            for (int i = 0; i < segment.rows; ++i) {
+                const int token = input[i];
+                q.toks.push_back(token);
+                q.ctoks.push_back(token < pk.eg_vocab ? pk.eg_map[(size_t) token] : 0);
+                run.mixed_tokens.push_back(token);
+            }
+        }
+        if (!forward_chunks(nullptr, decode_rows + prompt_rows, decode_rows, err,
+                            -1, nullptr, 0, 0, 0, nullptr, &run)) return false;
+        for (Dev& d : devs) {
+            cudaSetDevice(d.id);
+            CK(cudaStreamSynchronize(d.st));
+        }
+        decode.pos += decode_rows;
+        prompt.pos += prompt_rows;
+        mruns.assign(1, MRun{decode_seq, 0, decode_rows, decode_at, speculative});
+        mrows.assign((size_t) decode_rows, decode_seq);
+        seq_point(prompt_seq, true);
+        const int kept = std::min(prompt_rows, tap_cap);
+        if (!seed_drafter(prompt.pos - kept, kept, 0, err, taps.rows)) return false;
+        if (!speculative) {
+            seq_point(decode_seq, true);
+            if (!seed_drafter(decode_at, decode_rows, 0, err)) return false;
+        }
+        seq_point(sq_bound, true);
+        st.tokens += decode_rows + prompt_rows;
+        cache_tick(decode_rows + prompt_rows);
+        std::fprintf(stderr, "ds4: continuous chunk batch decode_rows=%d prompt_rows=%d speculative=%d\n",
+                     decode_rows, prompt_rows, speculative);
+        return true;
+    }
+
     // n conversations' runs of rows through the model together: run i is conversation sv[i]'s tokens toks[i][0 ..
     // lens[i]) at its next positions, its rows after the runs before it.  A run of one is step_multi's row; with
     // `spec` each run is a verify window (its backups kept, its drafter rings left for verify_multi to seed with the
@@ -24674,6 +24976,27 @@ int Model::prefill_queue_budget() const { return p_->prefill_queue_budget(); }
 bool Model::prefill_queue(const std::vector<PrefillInput>& inputs, std::string& err,
                           const std::function<void(int, int)>& progress) {
     return p_->prefill_queue_chunks(inputs, err, progress);
+}
+bool Model::step_continuous(int decode_seq, const int* decode_tokens, int decode_rows,
+                            int prompt_seq, const int* prompt_tokens, int prompt_rows,
+                            bool speculative, std::string& err) {
+    if (decode_tokens == nullptr || prompt_tokens == nullptr ||
+        decode_rows < 1 || decode_rows > kWin || prompt_rows < 1 ||
+        (!speculative && decode_rows != 1)) {
+        err = "invalid continuous batch spans";
+        return false;
+    }
+    if (prompt_rows > kWin - decode_rows)
+        return p_->continuous_chunk(decode_seq, decode_tokens, decode_rows,
+                                    prompt_seq, prompt_tokens, prompt_rows, speculative, err);
+    const int seqs[2] = {decode_seq, prompt_seq};
+    const int* rows[2] = {decode_tokens, prompt_tokens};
+    const int sizes[2] = {decode_rows, prompt_rows};
+    if (!p_->step_runs(seqs, rows, sizes, 2, speculative, err)) return false;
+    return !speculative || p_->commit_multi_known(1, err);
+}
+int Model::continuous_prompt_capacity(int decode_rows) const {
+    return p_->continuous_prompt_capacity(decode_rows);
 }
 bool Model::prefill_multi(const int* seqs, const int* const* toks, const int* lens, int n, std::string& err) {
     if (n != 2 || seqs == nullptr || toks == nullptr || lens == nullptr) {
