@@ -178,6 +178,20 @@ def main():
     if yoco_split:
         split = "10,10,20" if len(heads) == 3 else "20,20"
         front_env.update(DS4_SPLIT=split, DS4_DSPARK_GROUP="1", DS4_YOCO="1")
+    # Production fast continuous batching; keep diagnostic arithmetic disabled.
+    if os.environ.get("MAYA_POOL_CONTINUOUS_BATCH", "0") == "1":
+        if a.parallel != 2:
+            raise ValueError("continuous batching requires parallel=2")
+        front_env.update(MAYA_DS4_CONCURRENT_PREFILL="1",
+                         MAYA_DS4_CONCURRENT_PREFILL_CHUNKS="1",
+                         MAYA_DS4_PREFILL_FIXED_HELPERS="1",
+                         MAYA_DS4_CONTINUOUS_BATCH="1",
+                         MAYA_DS4_CONTINUOUS_PREFILL_ROWS="512",
+                         MAYA_DS4_CHUNK_NATIVE_HC_CHECK="0",
+                         MAYA_DS4_CHUNK_SPLIT_PROJECT_CHECK="0",
+                         MAYA_DS4_CHUNK_EXACT_SUM_CHECK="0",
+                         DS4_LT="1", MAYA_DS4_NO_TC="0", MAYA_DS4_NO_LIGHT="0",
+                         MAYA_DS4_EXPERT_MMQ="0", MAYA_DS4_PREFILL_FUSED="0")
     cfg = dict(cwd=str(ROOT), backend="hip", gpu=heads, mixed_gpus=False, model_name="testmodel",
                installer={"family": "deepseek", "quant": "DeepSeek-V4.1-Flash-1017"},
                tokenizer=str(PACK / "tokenizer"), log=str(state / "engine.log"), host=a.host, port=a.port,
