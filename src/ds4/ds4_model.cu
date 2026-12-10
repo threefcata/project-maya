@@ -7961,10 +7961,31 @@ struct Model::Impl {
                     if (mine > 0) mslots[mi] = mroom[mi] * mean / mine;
                 }
             const double budget = *std::min_element(mslots.begin(), mslots.end());
+            std::vector<std::vector<int>> shard_elig;
+            if (rh_pool_shards > 0) {
+                shard_elig.resize(L.size());
+                for (const Layer& l : L) {
+                    if (l.grp != (int) gi || l.mtp || l.n_cls > 1 || away(l.il)) continue;
+                    std::vector<int> ord((size_t) l.n_exp);
+                    std::iota(ord.begin(), ord.end(), 0);
+                    const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
+                    std::stable_sort(ord.begin(), ord.end(), [&](int a, int b) { return p[a] > p[b]; });
+                    if (rh_pool_lead_resident.empty())
+                        ord.erase(ord.begin(), ord.begin() + std::min((size_t) rh_pool_skip, ord.size()));
+                    ord.erase(std::remove_if(ord.begin(), ord.end(), [&](int e) {
+                        return !rh_pool_shard_owns(l.il, e) ||
+                               (!rh_pool_lead_resident.empty() && rh_pool_lead_resident[(size_t) l.il * g.n_exp + e]);
+                    }), ord.end());
+                    shard_elig[(size_t) l.il] = std::move(ord);
+                }
+            }
+            const auto layer_cap = [&](const Layer& l) -> int {
+                return rh_pool_shards > 0 ? (int) shard_elig[(size_t) l.il].size() : l.n_exp;
+            };
             double want = 0, seen = 0;
             for (const Layer& l : L)
                 if (l.grp == (int) gi && !l.mtp && l.n_cls == 1 && !away(l.il)) {
-                    want += (double) ucount(l) * l.n_exp;
+                    want += (double) ucount(l) * layer_cap(l);
                     for (int e = 0; e < l.n_exp; ++e) seen += prof[(size_t) l.il * g.n_exp + e];
                 }
             // DS4_RECENT_FIT=2 (ds4_place.hpp): by the profile, each layer first its recent set, a static and the spare,
@@ -8003,13 +8024,20 @@ struct Model::Impl {
                     if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
                     l.n_vram = 0;
                     if (away(l.il)) continue;   // (the pool: another PC runs this layer)
+                    const int cap_e = layer_cap(l);
+                    if (cap_e <= 0) continue;
                     const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
                     double sum = 0;
                     for (int e = 0; e < l.n_exp; ++e) sum += p[e];
                     std::vector<double>& s = sh[(size_t) l.il];
-                    for (int e = 0; e < l.n_exp; ++e)
-                        s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
-                    std::sort(s.begin(), s.end(), std::greater<double>());
+                    if (rh_pool_shards > 0) {
+                        for (int e : shard_elig[(size_t) l.il])
+                            s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
+                    } else {
+                        for (int e = 0; e < l.n_exp; ++e)
+                            s.push_back(0.9 * (sum > 0 ? p[e] / sum : 1.0 / l.n_exp) + 0.1 / l.n_exp);
+                        std::sort(s.begin(), s.end(), std::greater<double>());
+                    }
                     pq.push({s[0] / ucount(l), l.il});
                 }
                 double used = 0;
@@ -8019,13 +8047,14 @@ struct Model::Impl {
                     Layer& l = L[(size_t) il];
                     if (used + ucount(l) > budget) continue;   // (this layer's experts no longer fit; smaller ones may)
                     used += ucount(l);
-                    if (++l.n_vram < l.n_exp) pq.push({sh[(size_t) il][(size_t) l.n_vram] / ucount(l), il});
+                    if (++l.n_vram < layer_cap(l)) pq.push({sh[(size_t) il][(size_t) l.n_vram] / ucount(l), il});
                 }
             } else {   // as even as the room goes: each layer the same share of its experts
                 const double frac = want > 0 ? std::min(1.0, budget / want) : 0.0;
                 for (Layer& l : L) {
                     if (l.grp != (int) gi || l.mtp || l.n_cls > 1) continue;
-                    l.n_vram = away(l.il) ? 0 : std::min(l.n_exp, (int) std::floor(frac * l.n_exp));
+                    const int cap_e = layer_cap(l);
+                    l.n_vram = away(l.il) ? 0 : std::min(cap_e, (int) std::floor(frac * cap_e));
                     // never more than fits: the floor of each layer's share can still round up the total
                     while (l.n_vram > 0 && (double) ucount(l) * l.n_vram > budget) --l.n_vram;
                 }
@@ -8035,7 +8064,8 @@ struct Model::Impl {
                 // what the floors left: whole experts, layer by layer
                 for (Layer& l : L) {
                     if (l.grp != (int) gi || l.mtp || l.n_cls > 1 || away(l.il)) continue;
-                    while (l.n_vram < l.n_exp && used + (double) ucount(l) <= budget) {
+                    const int cap_e = layer_cap(l);
+                    while (l.n_vram < cap_e && used + (double) ucount(l) <= budget) {
                         ++l.n_vram;
                         used += (double) ucount(l);
                     }
@@ -8243,7 +8273,7 @@ struct Model::Impl {
                 if (rh_pool_lead_resident.empty())
                     order.erase(order.begin(), order.begin() + std::min((size_t) rh_pool_skip, order.size()));
                 order.erase(std::remove_if(order.begin(), order.end(), [&](int e) {
-                    return (e + l.il) % rh_pool_shards != rh_pool_shard ||
+                    return !rh_pool_shard_owns(l.il, e) ||
                            (!rh_pool_lead_resident.empty() && rh_pool_lead_resident[(size_t) l.il * g.n_exp + e]);
                 }), order.end());
                 l.n_vram = std::min(l.n_vram, (int) order.size());

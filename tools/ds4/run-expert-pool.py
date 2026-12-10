@@ -16,18 +16,24 @@ import uuid
 
 ROOT = Path(__file__).resolve().parents[2]
 ORIGINAL = ROOT.parent / "project-maya"
-PACK = ROOT.parent / "maya-data/deepseek-iq2_xxs"
+PACK = Path(os.environ.get("MAYA_POOL_PACK") or ROOT.parent / "maya-data/deepseek-iq2_xxs").expanduser().resolve()
 MAX_HIP_HEADS = 8
+
+
+def t10_devices():
+    """Map PCI-ordered CUDA ordinals to (NVML index, total MiB) for helper GPUs."""
+    rows = subprocess.check_output(
+        ["nvidia-smi", "--query-gpu=index,pci.bus_id,name,memory.total", "--format=csv,noheader,nounits"],
+        text=True, timeout=10,
+    ).splitlines()
+    devices = sorted((row.split(",", 3) for row in rows), key=lambda row: row[1].strip().lower())
+    return {i: (int(index), int(float(mem_mib))) for i, (index, _, _name, mem_mib) in enumerate(devices)
+            if int(float(mem_mib)) > 0}
 
 
 def t10_indices():
     """Map PCI-ordered CUDA ordinals to the NVML indices used by the Monitor."""
-    rows = subprocess.check_output(
-        ["nvidia-smi", "--query-gpu=index,pci.bus_id,name", "--format=csv,noheader"],
-        text=True, timeout=10,
-    ).splitlines()
-    devices = sorted((row.split(",", 2) for row in rows), key=lambda row: row[1].strip().lower())
-    return {i: int(index) for i, (index, _, name) in enumerate(devices) if name.strip() == "Tesla T10"}
+    return {i: idx for i, (idx, _) in t10_devices().items()}
 
 
 def main():
@@ -68,10 +74,12 @@ def main():
         heads = [int(x) for x in a.hip_heads.split(",")] if a.hip_heads is not None else [0]
     except ValueError:
         p.error("GPU lists must contain comma-separated ordinals")
+    detected_devs = {}
     detected = {}
     if a.helpers:
         try:
-            detected = t10_indices()
+            detected_devs = t10_devices()
+            detected = {i: idx for i, (idx, _) in detected_devs.items()}
         except (OSError, ValueError, subprocess.SubprocessError) as exc:
             p.error(f"could not enumerate T10 helpers: {exc}")
         if a.helpers == "auto":
@@ -92,7 +100,10 @@ def main():
         if not a.continuous_batching or a.continuous_prefill_rows <= 15:
             p.error("--continuous-stable-chunk requires --continuous-batching and --continuous-prefill-rows >15")
         a.decode_only = True
-    if len(heads) > 1 and a.kv_dir is not None:
+    yoco_split = os.environ.get("MAYA_POOL_YOCO_SPLIT") == "1"
+    if yoco_split and (heads not in ([0, 1], [0, 1, 2]) or a.dspark != "on"):
+        p.error("MAYA_POOL_YOCO_SPLIT=1 requires --hip-heads 0,1 or 0,1,2 and --dspark on")
+    if len(heads) > 1 and a.kv_dir is not None and not yoco_split:
         p.error("use a fresh state without --kv-dir for the experimental multi-head layout")
     with socket.socket() as sock:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -108,7 +119,7 @@ def main():
     clean = dict(os.environ)
     for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL",
                 "MAYA_API_KEY", "MAYA_MIXED_FRONT", "DS4_SPLIT", "DS4_RHELPER", "DS4_RHELPER_SERVE", "DS4_RHELPER_POOL",
-                "DS4_RHELPER_SHARD", "DS4_RHELPER_POOL_PREFILL", "DS4_RHELPER_RESIDENCY", "DS4_RHELPER_POOL_F16",
+                "DS4_RHELPER_SHARD", "DS4_RHELPER_SHARD_WEIGHT", "DS4_RHELPER_POOL_PREFILL", "DS4_RHELPER_RESIDENCY", "DS4_RHELPER_POOL_F16",
                 "DS4_RHELPER_POOL_SWAP", "DS4_RHELPER_POOL_PIN_OUT", "DS4_RHELPER_POOL_LEADS",
                 "DS4_CONCURRENT_PREFILL", "MAYA_DS4_CONCURRENT_PREFILL",
                 "MAYA_DS4_CONCURRENT_PREFILL_CHUNKS", "DS4_CONCURRENT_PREFILL_CHUNKS",
@@ -164,6 +175,9 @@ def main():
     if a.prefill_layout == "chunk-major":
         front_env["DS4_LAYER_MAJOR"] = "0"
         front_env["DS4_FLOW_BUFFERED"] = str(a.context)
+    if yoco_split:
+        split = "10,10,20" if len(heads) == 3 else "20,20"
+        front_env.update(DS4_SPLIT=split, DS4_DSPARK_GROUP="1", DS4_YOCO="1")
     cfg = dict(cwd=str(ROOT), backend="hip", gpu=heads, mixed_gpus=False, model_name="testmodel",
                installer={"family": "deepseek", "quant": "DeepSeek-V4.1-Flash-1017"},
                tokenizer=str(PACK / "tokenizer"), log=str(state / "engine.log"), host=a.host, port=a.port,
@@ -181,8 +195,11 @@ def main():
         signal.signal(sig, stop)
     workers = []
     api = None
+    weights = [max(1, round(max(1024, detected_devs[idx][1] - 2048) / 1024)) for idx in ids]
+    weight_total = sum(weights)
+    weight_lo = 0
     try:
-        for shard, (idx, name) in enumerate(zip(ids, names)):
+        for shard, (idx, name, weight) in enumerate(zip(ids, names, weights)):
             profile = state / f"worker-{idx}-profile.bin"
             shutil.copyfile(seed, profile)
             env = dict(clean, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=str(idx), LD_LIBRARY_PATH=lib,
@@ -193,6 +210,9 @@ def main():
                        DS4_RHELPER_POOL_SWAP=front_env.get("DS4_RHELPER_POOL_SWAP", "0"),
                        DS4_LANE_CAL="none", MAYA_DS4_LT_STORE="", MAYA_DS4_LATE_FILE="none",
                        MAYA_DS4_SLOT_KEEP="0")
+            if len(ids) > 1 and weight_total > 0:
+                env["DS4_RHELPER_SHARD_WEIGHT"] = f"{weight_lo}:{weight_lo + weight}/{weight_total}"
+            weight_lo += weight
             with (state / f"worker-{idx}.log").open("wb") as log:
                 workers.append(subprocess.Popen(
                     [str(cuda), *common, "--parallel", "1", "--vision", "off", "--max-context", "4352", "--dspark", "none",

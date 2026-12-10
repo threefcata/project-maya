@@ -17,6 +17,15 @@
     std::vector<RhPoolPeer> rh_peers;
     std::vector<int> rh_owners;
     int rh_pool_shard = 0, rh_pool_shards = 0, rh_pool_skip = 0;
+    int rh_pool_weight_lo = 0, rh_pool_weight_hi = 0, rh_pool_weight_total = 0;
+    bool rh_pool_shard_owns(int il, int e) const {
+        if (rh_pool_weight_total > 0) {
+            const uint32_t h = (uint32_t) (e + il * 31) * 2654435761u;
+            const int bucket = (int) (h % (uint32_t) rh_pool_weight_total);
+            return bucket >= rh_pool_weight_lo && bucket < rh_pool_weight_hi;
+        }
+        return (e + il) % rh_pool_shards == rh_pool_shard;
+    }
     int rh_pool_swap = 0;
     uint64_t rh_pack_id = 0;
     std::vector<uint8_t> rh_pool_lead_resident;
@@ -456,6 +465,16 @@
                 err = "DS4_RHELPER_SHARD requires an experts-only worker and INDEX/COUNT/SKIP";
                 return false;
             }
+            if (const char* w = std::getenv("DS4_RHELPER_SHARD_WEIGHT"); w != nullptr && w[0] != '\0') {
+                if (std::sscanf(w, "%d:%d/%d%c", &rh_pool_weight_lo, &rh_pool_weight_hi,
+                                &rh_pool_weight_total, &extra) != 3 ||
+                    rh_pool_weight_total < 1 || rh_pool_weight_total > 4096 ||
+                    rh_pool_weight_lo < 0 || rh_pool_weight_lo >= rh_pool_weight_hi ||
+                    rh_pool_weight_hi > rh_pool_weight_total) {
+                    err = "DS4_RHELPER_SHARD_WEIGHT requires LO:HI/TOTAL with 0 <= LO < HI <= TOTAL";
+                    return false;
+                }
+            }
             if (const char* n = std::getenv("DS4_RHELPER_POOL_LEADS"); n != nullptr &&
                 (std::sscanf(n, "%d%c", &rh_prompt_lanes, &extra) != 1 ||
                  rh_prompt_lanes < 1 || rh_prompt_lanes > kRhMaxLeads)) {
@@ -562,6 +581,17 @@
                 return false;
             }
         }
+        size_t total_nonres = 0, pool_assigned = 0;
+        for (const Layer& l : L) {
+            if (l.mtp) continue;
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (l.slot[(size_t) e] >= 0) continue;
+                ++total_nonres;
+                if (rh_owners[(size_t) l.il * g.n_exp + e] >= 0) ++pool_assigned;
+            }
+        }
+        std::fprintf(stderr, "ds4: expert pool: %zu of %zu nonresident trunk experts resident in pool VRAM (%zu left on CPU lane)\n",
+                     pool_assigned, total_nonres, total_nonres - pool_assigned);
 #else
         (void) err;
 #endif
@@ -625,8 +655,10 @@
             RhPoolPeer& p = rh_peers[job.peer];
             const auto* flag = (volatile unsigned*) (p.base + rh_off_flags) + kRing + slot;
             const double start = now_ms();
-            while (*flag != seq && p.healthy->load() && !p.hdr->dead && now_ms() < job.deadline)
-                std::this_thread::sleep_for(std::chrono::microseconds(10));
+            while (*flag != seq && p.healthy->load() && !p.hdr->dead && now_ms() < job.deadline) {
+                if (now_ms() - start < 0.25) cpu_relax();
+                else std::this_thread::sleep_for(std::chrono::microseconds(10));
+            }
             st.helper_ms += now_ms() - start;
             if (*flag != seq) {
                 p.healthy->store(false);  // never reuse this worker's slots after a timeout
