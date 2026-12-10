@@ -124,11 +124,14 @@ def main():
                 "DS4_CONCURRENT_PREFILL", "MAYA_DS4_CONCURRENT_PREFILL",
                 "MAYA_DS4_CONCURRENT_PREFILL_CHUNKS", "DS4_CONCURRENT_PREFILL_CHUNKS",
                 "MAYA_DS4_PREFILL_FIXED_HELPERS", "MAYA_DS4_CONTINUOUS_BATCH",
-                "MAYA_DS4_CONTINUOUS_PREFILL_ROWS"):
+                "MAYA_DS4_CONTINUOUS_PREFILL_ROWS", "DS4_HC_FUSE", "DS4_DECODE_TRIM"):
         clean.pop(key, None)
     front_env = dict(ROCR_VISIBLE_DEVICES="GPU-02b51d3f1d81e016", DS4_BORROW="0", MAYA_DS4_SLOT_KEEP="0",
                      DS4_LANE_CAL=str(state / "front-lane.txt"), MAYA_DS4_LATE_FILE="none",
                      MAYA_DS4_LT_STORE=str(state / "front-lt.txt"))
+    for key in ("DS4_HC_FUSE", "DS4_DECODE_TRIM"):
+        if os.environ.get(key):
+            front_env[key] = os.environ[key]
     if a.hip_heads is not None:
         front_env.pop("ROCR_VISIBLE_DEVICES")
     if a.concurrent_prefill:
@@ -176,7 +179,7 @@ def main():
         front_env["DS4_LAYER_MAJOR"] = "0"
         front_env["DS4_FLOW_BUFFERED"] = str(a.context)
     if yoco_split:
-        split = "10,10,20" if len(heads) == 3 else "20,20"
+        split = os.environ.get("MAYA_POOL_SPLIT") or ("10,10,20" if len(heads) == 3 else "20,20")
         front_env.update(DS4_SPLIT=split, DS4_DSPARK_GROUP="1", DS4_YOCO="1")
     # Production fast continuous batching; keep diagnostic arithmetic disabled.
     if os.environ.get("MAYA_POOL_CONTINUOUS_BATCH", "0") == "1":
@@ -209,8 +212,13 @@ def main():
         signal.signal(sig, stop)
     workers = []
     api = None
-    weights = [max(1, round(max(1024, detected_devs[idx][1] - 2048) / 1024)) for idx in ids]
+    usable_mib = [max(1024, detected_devs[idx][1] - 2048) for idx in ids]
+    weights = [max(1, round(m / 1024)) for m in usable_mib]
     weight_total = sum(weights)
+    # Skip the 2-minute CPU-lane page-cache read-ahead on the lead when the helper
+    # pool's usable VRAM comfortably holds all nonresident experts (~75 GB).
+    if names and "DS4_WARM_CAP_GB" not in os.environ and sum(usable_mib) >= 75 * 1024:
+        front_env["DS4_WARM_CAP_GB"] = "0"
     weight_lo = 0
     try:
         for shard, (idx, name, weight) in enumerate(zip(ids, names, weights)):

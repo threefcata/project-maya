@@ -143,8 +143,16 @@
         return true;
     }
 
+    int rh_pool_prompt_min() const {
+        static const int m = [] {
+            const char* v = std::getenv("DS4_RHELPER_POOL_PMIN");
+            return v ? std::clamp(std::atoi(v), 1, kRhPRows) : 16;
+        }();
+        return m;
+    }
+
     int rh_pool_prompt_owner(const Chunk& c, const Layer& l, int e, int T) const {
-        if (!c.flow || chunk_par() || rh_owners.empty() || T < 64 || T > rh_pool_prompt_cap ||
+        if (!c.flow || chunk_par() || rh_owners.empty() || T < rh_pool_prompt_min() || T > rh_pool_prompt_cap ||
             l.mtp || l.nm != 1)
             return -1;
         const int i = rh_owners[(size_t) l.il * g.n_exp + e];
@@ -155,7 +163,7 @@
                               bool& staged, std::string& err) {
         staged = false;
         if (rh_owners.empty() || !c.flow || chunk_par() || l.mtp || l.nm != 1 ||
-            T < 64 || T > rh_pool_prompt_cap) return true;
+            T < rh_pool_prompt_min() || T > rh_pool_prompt_cap) return true;
         const size_t stride = (size_t) g.dim * (rh_pool_prefill_f16 ? sizeof(uint16_t) : sizeof(float));
         const size_t width = (size_t) T * kPicks;
         RhLeadPrompt& q = rh_lead_prompt[(size_t) l.dev];
@@ -363,8 +371,10 @@
             RhPoolPeer& p = rh_peers[job.peer];
             const double wait = now_ms();
             const auto& seq_done = rh_prompt_done(*p.hdr, lane);
-            while (seq_done != job.seq && p.healthy->load() && !p.hdr->dead && now_ms() < job.deadline)
-                std::this_thread::sleep_for(std::chrono::microseconds(20));
+            while (seq_done != job.seq && p.healthy->load() && !p.hdr->dead && now_ms() < job.deadline) {
+                if (now_ms() - wait < 0.25) cpu_relax();
+                else std::this_thread::sleep_for(std::chrono::microseconds(20));
+            }
             q.wait_ms += now_ms() - wait;
             if (seq_done != job.seq) {
                 p.healthy->store(false);
@@ -635,8 +645,6 @@
                 dst.ids[t][j] = pick.first;
                 dst.w[t][j] = r.w[t][j];
             }
-            for (int t = 0; t < T; ++t)
-                if (!copied[t]) std::fill_n(dst.x[t], g.dim, 0.0f);
             auto* queue = (RhJob*) (p.base + 4096);
             dst.seq = seq;
             queue[h % kRhJobs] = {il, T, seq, 0};
@@ -673,9 +681,14 @@
             const float* y = (const float*) (p.base + rh_off_res) + slot * kWin * D;
             for (int t = 0; t < T; ++t) {
                 if (!used[t]) continue;
-                for (size_t j = 0; j < D; ++j)
-                    rp.part[t][j] = (rp.cpu[t] ? rp.part[t][j] : 0.0f) + y[(size_t) t * D + j];
-                rp.cpu[t] = 1;
+                float* __restrict dst = rp.part[t];
+                const float* __restrict src = y + (size_t) t * D;
+                if (!rp.cpu[t]) {
+                    std::memcpy(dst, src, D * sizeof(float));
+                    rp.cpu[t] = 1;
+                } else {
+                    for (size_t j = 0; j < D; ++j) dst[j] += src[j];
+                }
             }
             if (p.picks == 0)
                 std::fprintf(stderr, "ds4: expert pool: %s completed its first job (%zu picks)\n",
