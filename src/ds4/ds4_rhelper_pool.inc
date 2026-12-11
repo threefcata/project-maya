@@ -9,7 +9,8 @@
         struct Mailbox {
             bool pinned_out = false;
             int* pos = nullptr;
-            unsigned submitted = 0;   // only that head reads/writes it
+            uint8_t* out_pin = nullptr;   // private pinned staging (avoids cross-driver /dev/shm pinning)
+            unsigned submitted = 0;       // only that head reads/writes it
         };
         std::vector<Mailbox> mailboxes;
         uint64_t jobs = 0, picks = 0, prompt_jobs = 0, prompt_picks = 0, prompt_swaps = 0;
@@ -63,6 +64,8 @@
     int rh_pool_prompt_cap = 0;
     bool rh_pool_pin_outputs = std::getenv("DS4_RHELPER_POOL_PIN_OUT") &&
                                std::atoi(std::getenv("DS4_RHELPER_POOL_PIN_OUT")) != 0;
+    bool rh_pool_stage_outputs = std::getenv("DS4_RHELPER_POOL_STAGE_OUT") == nullptr ||
+                                 std::atoi(std::getenv("DS4_RHELPER_POOL_STAGE_OUT")) != 0;
 
     static unsigned long long rh_pool_backlog(const RhPoolPeer& p) {
         std::lock_guard<std::mutex> lock(*p.mu);
@@ -366,57 +369,108 @@
         RhLeadPrompt& q = rh_lead_prompt[(size_t) lane];
         done.assign(bounds.size(), 0);
         const size_t D = g.dim;
+        const size_t elem_bytes = rh_pool_prefill_f16 ? sizeof(uint16_t) : sizeof(float);
         double merge_begin = 0;
-        for (const auto& job : jobs) {
-            RhPoolPeer& p = rh_peers[job.peer];
-            const double wait = now_ms();
-            const auto& seq_done = rh_prompt_done(*p.hdr, lane);
-            while (seq_done != job.seq && p.healthy->load() && !p.hdr->dead && now_ms() < job.deadline) {
-                if (now_ms() - wait < 0.25) cpu_relax();
+        // Poll ready-first and stage /dev/shm outputs into private HIP-pinned buffers
+        // in parallel while the lead GPU runs its VRAM experts, then submit async H2D
+        // + accumulation in strict deterministic peer order.
+        std::vector<uint8_t> state(jobs.size(), 0);   // 0=pending, 1=staged, 2=failed
+        std::vector<size_t> ready_batch;
+        ready_batch.reserve(jobs.size());
+        size_t next_submit = 0;
+        double wait_start = 0;
+        while (next_submit < jobs.size()) {
+            ready_batch.clear();
+            const double now = now_ms();
+            for (size_t idx = next_submit; idx < jobs.size(); ++idx) {
+                if (state[idx] != 0) continue;
+                const auto& job = jobs[idx];
+                RhPoolPeer& p = rh_peers[job.peer];
+                if (rh_prompt_done(*p.hdr, lane) == job.seq) {
+                    ready_batch.push_back(idx);
+                } else if (!p.healthy->load() || p.hdr->dead || now >= job.deadline) {
+                    state[idx] = 2;
+                }
+            }
+            if (!ready_batch.empty()) {
+                if (wait_start != 0) {
+                    q.wait_ms += now - wait_start;
+                    wait_start = 0;
+                }
+                std::atomic_thread_fence(std::memory_order_acquire);
+                const double t_stage = now_ms();
+                if (merge_begin == 0) merge_begin = t_stage;
+                const auto stage_one = [&](int k) {
+                    const auto& job = jobs[ready_batch[(size_t) k]];
+                    RhPoolPeer& p = rh_peers[job.peer];
+                    auto& m = p.mailboxes[(size_t) lane];
+                    std::memcpy(m.pos, job.positions.data(), job.positions.size() * sizeof(int));
+                    if (m.out_pin != nullptr) {
+                        const auto* out = p.base + rh_prompt_shift(lane) + rh_off_pout;
+                        std::memcpy(m.out_pin, out, (size_t) job.rows * D * elem_bytes);
+                    }
+                };
+                if (ready_batch.size() > 1 && q.packers) q.packers->run((int) ready_batch.size(), stage_one);
+                else for (size_t k = 0; k < ready_batch.size(); ++k) stage_one((int) k);
+                for (size_t idx : ready_batch) state[idx] = 1;
+            }
+            bool submitted_any = false;
+            while (next_submit < jobs.size() && state[next_submit] != 0) {
+                const auto& job = jobs[next_submit];
+                RhPoolPeer& p = rh_peers[job.peer];
+                if (state[next_submit] == 2) {
+                    p.healthy->store(false);
+                    if (rh_pool_fixed_prefill()) {
+                        err = "fixed prefill helper result unavailable; reload required";
+                        return false;
+                    }
+                    std::fprintf(stderr, "ds4: expert pool: %s missed a prompt job; lead streams its experts\n", p.name.c_str());
+                    ++next_submit;
+                    submitted_any = true;
+                    continue;
+                }
+                if (merge_begin == 0) merge_begin = now_ms();
+                auto& m = p.mailboxes[(size_t) lane];
+                const void* out_src = m.out_pin != nullptr ? (const void*) m.out_pin
+                                                           : (const void*) (p.base + rh_prompt_shift(lane) + rh_off_pout);
+                CK(cudaMemcpyAsync(q.pos, m.pos, job.positions.size() * sizeof(int),
+                                   cudaMemcpyHostToDevice, d.st));
+                if (rh_pool_prefill_f16) {
+                    CK(cudaMemcpyAsync(q.yh, out_src, (size_t) job.rows * D * sizeof(uint16_t),
+                                       cudaMemcpyHostToDevice, d.st));
+                    helper_add_rows(c.acc, q.yh, q.pos, T, g.dim, d.st);
+                } else {
+                    CK(cudaMemcpyAsync(q.y, out_src, (size_t) job.rows * D * sizeof(float),
+                                       cudaMemcpyHostToDevice, d.st));
+                    moe_combine(c.acc, q.y, q.pos, q.ones, T, 1, 0, job.rows, g.dim, d.st);
+                }
+                for (int slot : job.slots) done[(size_t) slot] = 1;
+                {
+                    std::lock_guard<std::mutex> lock(*p.mu);
+                    if (p.prompt_jobs == 0)
+                        std::fprintf(stderr, "ds4: expert pool: %s completed its first prompt job (layer %d, %d of %d rows, %llu picks)\n",
+                                     p.name.c_str(), l.il, job.rows, T, (unsigned long long) job.picks);
+                    if (job.swaps && !p.prompt_swaps)
+                        std::fprintf(stderr, "ds4: expert pool: %s completed its first swap job (%llu experts)\n",
+                                     p.name.c_str(), (unsigned long long) job.swaps);
+                    p.prompt_swaps += job.swaps;
+                    ++p.prompt_jobs;
+                    p.prompt_picks += job.picks;
+                }
+                q.rows += (uint64_t) job.rows;
+                q.picks += job.picks;
+                ++next_submit;
+                submitted_any = true;
+            }
+            if (next_submit < jobs.size() && ready_batch.empty() && !submitted_any) {
+                if (wait_start == 0) wait_start = now_ms();
+                if (now_ms() - wait_start < 0.25) cpu_relax();
                 else std::this_thread::sleep_for(std::chrono::microseconds(20));
             }
-            q.wait_ms += now_ms() - wait;
-            if (seq_done != job.seq) {
-                p.healthy->store(false);
-                if (rh_pool_fixed_prefill()) {
-                    err = "fixed prefill helper result unavailable; reload required";
-                    return false;
-                }
-                std::fprintf(stderr, "ds4: expert pool: %s missed a prompt job; lead streams its experts\n", p.name.c_str());
-                continue;
-            }
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (merge_begin == 0) merge_begin = now_ms();
-            auto& m = p.mailboxes[(size_t) lane];
-            const auto* out = p.base + rh_prompt_shift(lane) + rh_off_pout;
-            std::memcpy(m.pos, job.positions.data(), job.positions.size() * sizeof(int));
-            CK(cudaMemcpyAsync(q.pos, m.pos, job.positions.size() * sizeof(int),
-                               cudaMemcpyHostToDevice, d.st));
-            if (rh_pool_prefill_f16) {
-                CK(cudaMemcpyAsync(q.yh, out, (size_t) job.rows * D * sizeof(uint16_t),
-                                   cudaMemcpyHostToDevice, d.st));
-                helper_add_rows(c.acc, q.yh, q.pos, T, g.dim, d.st);
-            } else {
-                CK(cudaMemcpyAsync(q.y, out, (size_t) job.rows * D * sizeof(float),
-                                   cudaMemcpyHostToDevice, d.st));
-                moe_combine(c.acc, q.y, q.pos, q.ones, T, 1, 0, job.rows, g.dim, d.st);
-            }
-            for (int slot : job.slots) done[(size_t) slot] = 1;
-            std::lock_guard<std::mutex> lock(*p.mu);
-            if (p.prompt_jobs == 0)
-                std::fprintf(stderr, "ds4: expert pool: %s completed its first prompt job (layer %d, %d of %d rows, %llu picks)\n",
-                             p.name.c_str(), l.il, job.rows, T, (unsigned long long) job.picks);
-            if (job.swaps && !p.prompt_swaps)
-                std::fprintf(stderr, "ds4: expert pool: %s completed its first swap job (%llu experts)\n",
-                             p.name.c_str(), (unsigned long long) job.swaps);
-            p.prompt_swaps += job.swaps;
-            ++p.prompt_jobs;
-            p.prompt_picks += job.picks;
-            q.rows += (uint64_t) job.rows;
-            q.picks += job.picks;
         }
+        if (wait_start != 0) q.wait_ms += now_ms() - wait_start;
         // The next dispatch synchronizes this same stream before reusing any
-        // peer's pinned scatter map or publishing another job to its mailbox.
+        // peer's pinned scatter map, staged output buffer, or publishing another job.
         if (merge_begin != 0) q.merge_ms += now_ms() - merge_begin;
         return true;
     }
@@ -553,12 +607,18 @@
             }
             if (rh_pool_prompt_cap > 0) {
                 p.mailboxes.resize((size_t) rh_prompt_lanes);
+                const size_t bytes = (size_t) rh_pool_prompt_cap * g.dim * (rh_pool_prefill_f16 ? 2 : 4);
                 for (int lane = 0; lane < rh_prompt_lanes; ++lane) {
                     auto& m = p.mailboxes[(size_t) lane];
                     CK(cudaSetDevice(devs[(size_t) lane].id));
                     if (!halloc(m.pos, (size_t) rh_pool_prompt_cap * kPicks, err)) return false;
+                    if (rh_pool_stage_outputs) {
+                        if (!halloc(m.out_pin, bytes, err)) return false;
+                        std::memset(m.out_pin, 0, bytes);
+                        m.pinned_out = true;
+                        continue;
+                    }
                     if (!rh_pool_pin_outputs) continue;
-                    const size_t bytes = (size_t) rh_pool_prompt_cap * g.dim * (rh_pool_prefill_f16 ? 2 : 4);
                     if (cudaHostRegister(p.base + rh_prompt_shift(lane) + rh_off_pout, bytes, cudaHostRegisterPortable) ==
                         cudaSuccess) m.pinned_out = true;
                     else (void) cudaGetLastError();
@@ -602,6 +662,12 @@
         }
         std::fprintf(stderr, "ds4: expert pool: %zu of %zu nonresident trunk experts resident in pool VRAM (%zu left on CPU lane)\n",
                      pool_assigned, total_nonres, total_nonres - pool_assigned);
+        if (rh_pool_prompt_cap > 0 && rh_pool_stage_outputs) {
+            const size_t mb = ((size_t) rh_pool_prompt_cap * g.dim * (rh_pool_prefill_f16 ? 2 : 4) *
+                               rh_peers.size() * (size_t) rh_prompt_lanes) >> 20;
+            std::fprintf(stderr, "ds4: expert pool: private pinned output staging enabled (%zu MiB across %zu peers x %d lanes)\n",
+                         mb, rh_peers.size(), rh_prompt_lanes);
+        }
 #else
         (void) err;
 #endif

@@ -760,10 +760,11 @@ struct Chunk {
     float* fat_gu = nullptr;
     int fat_r = 0, fat_ff = 0;
     bool fat_off = false;
-    // host-mapped: a chunk's hand-off to the next group (h | pre | topk | cand), two in flight (slot = chunk % 2), each
-    // with its flag, and the next group's members' acknowledgements [slot][member] (32 apart)
-    uint8_t* hand[2] = {nullptr, nullptr};
-    unsigned* hand_flag[2] = {nullptr, nullptr};
+    // host-mapped: a chunk's hand-off to the next group (h | pre | topk | cand), kHandSlots in flight (slot = chunk % kHandSlots),
+    // each with its flag, and the next group's members' acknowledgements [slot][member] (32 apart)
+    static constexpr int kHandSlots = 4;
+    uint8_t* hand[kHandSlots] = {};
+    unsigned* hand_flag[kHandSlots] = {};
     unsigned* hand_ack = nullptr;
     unsigned arb_seq = 0;        // the group's chunk all-reduces
     ArAux ar_aux;                // (allreduce_dma's pieces: its copies out on a stream of their own)
@@ -1009,14 +1010,14 @@ struct Src {
     bool remote = false;
     uint8_t* x_stage = nullptr;
     unsigned* x_flag = nullptr;
-    // pipelined chunks: a second staging slot (slot 1; slot 0 is x_stage), its flag, and the readers' acknowledgements
+    // pipelined chunks: kHandSlots staging slots (slot 0 is x_stage), their flags, and the readers' acknowledgements
     // [slot][device] (32 apart); readers: the devices outside the source's group that read it
-    uint8_t* x_stage1 = nullptr;
-    unsigned* x_flag1 = nullptr;
+    uint8_t* x_stages[Chunk::kHandSlots] = {};
+    unsigned* x_flags[Chunk::kHandSlots] = {};
     unsigned* x_ack = nullptr;
     std::vector<int> readers;
-    uint8_t* stage(int slot) const { return slot ? x_stage1 : x_stage; }
-    unsigned* flag(int slot) const { return slot ? x_flag1 : x_flag; }
+    uint8_t* stage(int slot) const { return x_stages[slot]; }
+    unsigned* flag(int slot) const { return x_flags[slot]; }
 };
 
 // a host thread that enqueues one device's work (threads mode)
@@ -4544,10 +4545,11 @@ struct Model::Impl {
             }
             if ((int) di == head_dev && !dalloc(d, d.logits, (size_t) kWin * g.vocab, err)) return false;
             if (!halloc(d.bounce, bounce_bytes(), err)) return false;
-            if (!dalloc(d, d.xcnt, 4, err) || !dalloc(d, d.hc_cnt, 2 * W, err) || !hmap(d.hand, bounce_bytes(), err) ||
+            if (!dalloc(d, d.xcnt, 32, err) || !dalloc(d, d.hc_cnt, 2 * W, err) || !hmap(d.hand, bounce_bytes(), err) ||
                 !hmap(d.hand_flag, 32, err) || !dalloc(d, d.grp_ptr, P, err) || !dalloc(d, d.grp_start, P + 1, err) ||
                 !dalloc(d, d.grp_ent, P, err) || !dalloc(d, d.n_groups, 4, err))
                 return false;
+            CK(cudaMemset(d.xcnt, 0, 32 * sizeof(unsigned)));
             if (g.n_mtp > 0 && !dalloc(d, d.tap, (size_t) tap_cap * D, err)) return false;
             if (g.n_mtp > 0 && (int) di == head_dev && !dalloc(d, d_confv, kWin, err)) return false;
             if (spec_bufs() && (int) di == head_dev && (!dalloc(d, d_ints, 64, err) || !dalloc(d, d_specq, kWin, err)))
@@ -4574,10 +4576,14 @@ struct Model::Impl {
         for (Src& sr : srcs) {
             if (sr.remote && (!hmap(sr.x_stage, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag, 32, err)))
                 return false;
-            if (sr.remote && chunk > 0 &&
-                (!hmap(sr.x_stage1, x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flag1, 32, err) ||
-                 !hmap(sr.x_ack, (size_t) 2 * devs.size() * 32, err)))
-                return false;
+            sr.x_stages[0] = sr.x_stage;
+            sr.x_flags[0] = sr.x_flag;
+            if (sr.remote && chunk > 0) {
+                for (int sl = 1; sl < Chunk::kHandSlots; ++sl)
+                    if (!hmap(sr.x_stages[sl], x_cap() * (ckv_rb() + ik_rb()), err) || !hmap(sr.x_flags[sl], 32, err))
+                        return false;
+                if (!hmap(sr.x_ack, (size_t) Chunk::kHandSlots * devs.size() * 32, err)) return false;
+            }
             const int sg = L[(size_t) sr.layer].grp;
             for (size_t di = 0; di < devs.size(); ++di)
                 if ((sr.ckv[di] != nullptr || sr.ik[di] != nullptr) && devs[di].grp != sg) sr.readers.push_back((int) di);
@@ -5783,14 +5789,15 @@ struct Model::Impl {
             }
             // (the hand-offs between groups: none where one group holds every layer - a chunk's h alone is 80 KB a row)
             const bool hands = d.mi == 0 && groups.size() > 1;
+            for (int sl = 0; sl < Chunk::kHandSlots; ++sl)
+                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 256, err))) return false;
             for (int sl = 0; sl < 2; ++sl) {
-                if (hands && (!hmap(c.hand[sl], chunk_hand_bytes(), err) || !hmap(c.hand_flag[sl], 32, err))) return false;
                 if (has_first && !halloc(c.emb_host[sl], C * D, err)) return false;
                 if (has_eg && !halloc(c.eg_host[sl], C * pk.eg_layers * (size_t) cols * (ehd + ehd / 32), err)) return false;
                 CK(cudaEventCreateWithFlags(&c.emb_ev[sl], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&c.eg_ev[sl], cudaEventDisableTiming));
             }
-            if (hands && !hmap(c.hand_ack, (size_t) 2 * 8 * 32, err)) return false;
+            if (hands && !hmap(c.hand_ack, (size_t) Chunk::kHandSlots * 8 * 32, err)) return false;
             CK(cudaStreamCreateWithFlags(&c.ar_aux.s2, cudaStreamNonBlocking));
             for (cudaEvent_t& e : c.ar_aux.ev) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
             CK(cudaStreamCreateWithFlags(&c.ar_s, cudaStreamNonBlocking));
@@ -19099,10 +19106,10 @@ struct Model::Impl {
                 fc.pdst = sr.ckv[(size_t) l.dev] + (size_t) g_first * ckv_rb();
                 fc.pdst_stride = (long long) ckv_rb();
                 finish(const_cast<float*>(latent), ng, HD, HD, fc, s);
-                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % 2, once
-                    const int slot = wp.source_slot >= 0 ? wp.source_slot : wp.k % 2;
-                    if (wp.k >= 2)
-                        for (int r : sr.readers) wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - 2, s);
+                if (mi == 0 && sr.remote) {   // the new rows for the other groups' readers (slot k % kHandSlots, once
+                    const int slot = wp.source_slot >= 0 ? wp.source_slot : wp.k % Chunk::kHandSlots;
+                    if (wp.k >= Chunk::kHandSlots)
+                        for (int r : sr.readers) wait_flags(sr.x_ack + ((size_t) slot * devs.size() + r) * 32, 1, 32, wp.win - Chunk::kHandSlots, s);
                     Xfer x;
                     x.src[0] = fc.pdst;
                     x.dst[0] = sr.stage(slot);
@@ -19431,18 +19438,23 @@ struct Model::Impl {
     }
 
     // a chunk's hand-off between groups: h | pre | topk | cand of a chunk of T rows
-    Xfer chunk_xfer(uint8_t* host, Chunk& c, int T, bool put) const {
+    // (when dst_il >= 0, skip topk if layer dst_il recomputes it, and skip cand if dst_il <= cand_src)
+    Xfer chunk_xfer(uint8_t* host, Chunk& c, int T, bool put, int dst_il = -1) const {
         const size_t nh = (size_t) T * g.hc * g.dim * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                      nc = (size_t) T * cand_stride() * 4;
+        const bool need_topk = dst_il < 0 || !L[(size_t) dst_il].ix_src;
+        const bool need_cand = dst_il < 0 || (g.cand_src >= 0 && dst_il > g.cand_src);
         void* dv[4] = {c.h, c.pre, c.topk, c.cand};
         uint8_t* hv[4] = {host, host + nh, host + nh + np, host + nh + np + nk};
         const size_t nb[4] = {nh, np, nk, nc};
+        const bool keep[4] = {true, true, need_topk, need_cand};
         Xfer x;
-        x.n = 4;
+        x.n = 0;
         for (int i = 0; i < 4; ++i) {
-            x.src[i] = put ? (const void*) dv[i] : (const void*) hv[i];
-            x.dst[i] = put ? (void*) hv[i] : dv[i];
-            x.bytes[i] = nb[i];
+            if (!keep[i]) continue;
+            x.src[x.n] = put ? (const void*) dv[i] : (const void*) hv[i];
+            x.dst[x.n] = put ? (void*) hv[i] : dv[i];
+            x.bytes[x.n++] = nb[i];
         }
         return x;
     }
@@ -20033,7 +20045,7 @@ struct Model::Impl {
             }
             Src& sr = srcs[(size_t) sidx];
             const int64_t q0 = run.p0[(size_t) kk];
-            const int sl = kk % 2;
+            const int sl = kk % Chunk::kHandSlots;
             const int64_t g_first = q0 / sr.ratio;
             const int ng = (int) std::max<int64_t>(0, (q0 + run.T[(size_t) kk]) / sr.ratio - g_first);
             Xfer x;
@@ -20056,7 +20068,7 @@ struct Model::Impl {
         // it: taken here a chunk later, after this device's first layers of the next chunk, which would have waited
         // behind them on its stream (the two groups one after the other, a chunk at a time)
         std::vector<int> late;
-        unsigned previous_hand[2] = {};
+        unsigned previous_hand[Chunk::kHandSlots] = {};
         int late_k = -1;
         const auto take_late = [&] {
             if (late.empty()) return;
@@ -20096,7 +20108,7 @@ struct Model::Impl {
             c.at_k.store(k, std::memory_order_relaxed);
             c.at_il.store(-1, std::memory_order_relaxed);
             const int64_t p0 = run.p0[(size_t) k];
-            const int T = run.T[(size_t) k], slot = k % 2;
+            const int T = run.T[(size_t) k], slot = k % 2, hslot = k % Chunk::kHandSlots;
             if (run.paired()) seq_point_device(run.conversations[(size_t) k], di);
             const bool last_k = k + 1 == nk;
             // (DS4_EG_LATE: a run of one chunk - its Engram layers wait for their own tables' rows instead)
@@ -20180,8 +20192,10 @@ struct Model::Impl {
                         init_pre(c.pre, T, s);
                     } else {
                         Chunk& a = *chunks[(size_t) L[(size_t) il - 1].dev];
-                        xfer_get(chunk_xfer(a.hand[slot], c, T, false), a.hand_flag[slot], wp.win, s);
-                        set_flag(a.hand_ack + ((size_t) slot * 8 + mi) * 32, wp.win, s);
+                        static const bool hand_bf16 = std::getenv("DS4_HAND_BF16") != nullptr && std::atoi(std::getenv("DS4_HAND_BF16")) != 0;
+                        if (hand_bf16) xfer_get_h_bf16(chunk_xfer(a.hand[hslot], c, T, false, il), a.hand_flag[hslot], wp.win, s);
+                        else xfer_get_tiled(chunk_xfer(a.hand[hslot], c, T, false, il), a.hand_flag[hslot], wp.win, s);
+                        set_flag(a.hand_ack + ((size_t) hslot * 8 + mi) * 32, wp.win, s);
                     }
                 }
                 for (int sidx : {L0.src, L0.ix_src ? L0.ik_src : -1}) {
@@ -20239,12 +20253,14 @@ struct Model::Impl {
                 // layer, those from the cut on)
                 if (last && mi == 0 && il + 1 < g.nl && run.runs(k, il + 1)) {
                     const int nnext = L[(size_t) il + 1].nm;
-                    if (run.paired() && previous_hand[slot] != 0)
-                        wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, previous_hand[slot], s);
-                    else if (!run.paired() && k >= 2 && run.runs(k - 2, il + 1))
-                        wait_flags(c.hand_ack + (size_t) slot * 8 * 32, nnext, 32, wp.win - 2, s);
-                    xfer_put(chunk_xfer(c.hand[slot], c, T, true), c.hand_flag[slot], wp.win, d.xcnt, s);
-                    previous_hand[slot] = wp.win;
+                    if (run.paired() && previous_hand[hslot] != 0)
+                        wait_flags(c.hand_ack + (size_t) hslot * 8 * 32, nnext, 32, previous_hand[hslot], s);
+                    else if (!run.paired() && k >= Chunk::kHandSlots && run.runs(k - Chunk::kHandSlots, il + 1))
+                        wait_flags(c.hand_ack + (size_t) hslot * 8 * 32, nnext, 32, wp.win - Chunk::kHandSlots, s);
+                    static const bool hand_bf16 = std::getenv("DS4_HAND_BF16") != nullptr && std::atoi(std::getenv("DS4_HAND_BF16")) != 0;
+                    if (hand_bf16) xfer_put_h_bf16(chunk_xfer(c.hand[hslot], c, T, true, il + 1), c.hand_flag[hslot], wp.win, d.xcnt, s);
+                    else xfer_put_tiled(chunk_xfer(c.hand[hslot], c, T, true, il + 1), c.hand_flag[hslot], wp.win, d.xcnt, s);
+                    previous_hand[hslot] = wp.win;
                 }
             }
             // (a front: chunk k's rows to the part, read back on this stream, sent by the sender thread)
@@ -22642,18 +22658,22 @@ struct Model::Impl {
     }
 
     // the hand-off between groups: h | pre | topk | cand of device d <-> the host-mapped buffer
-    Xfer hand_xfer(uint8_t* host, Dev& d, int T, bool put) const {
+    Xfer hand_xfer(uint8_t* host, Dev& d, int T, bool put, int dst_il = -1) const {
         const size_t nh = (size_t) T * g.hc * g.dim * 4, np = (size_t) T * 8 * 4, nk = (size_t) T * topk_stride() * 4,
                      nc = (size_t) T * cand_stride() * 4;
+        const bool need_topk = dst_il < 0 || !L[(size_t) dst_il].ix_src;
+        const bool need_cand = dst_il < 0 || (g.cand_src >= 0 && dst_il > g.cand_src);
         void* dv[4] = {d.h, d.pre, d.topk, d.cand};
         uint8_t* hv[4] = {host, host + nh, host + nh + np, host + nh + np + nk};
         const size_t nb[4] = {nh, np, nk, nc};
+        const bool keep[4] = {true, true, need_topk, need_cand};
         Xfer x;
-        x.n = 4;
+        x.n = 0;
         for (int i = 0; i < 4; ++i) {
-            x.src[i] = put ? (const void*) dv[i] : (const void*) hv[i];
-            x.dst[i] = put ? (void*) hv[i] : dv[i];
-            x.bytes[i] = nb[i];
+            if (!keep[i]) continue;
+            x.src[x.n] = put ? (const void*) dv[i] : (const void*) hv[i];
+            x.dst[x.n] = put ? (void*) hv[i] : dv[i];
+            x.bytes[x.n++] = nb[i];
         }
         return x;
     }
@@ -22690,7 +22710,7 @@ struct Model::Impl {
                     init_pre(d.pre, T, s);
                 } else {
                     const Dev& a = devs[(size_t) L[(size_t) il - 1].dev];
-                    xfer_get(hand_xfer(a.hand, d, T, false), a.hand_flag, wp.win, s);
+                    xfer_get(hand_xfer(a.hand, d, T, false, il), a.hand_flag, wp.win, s);
                 }
             }
             // the compressed KV / index keys another group's source layer wrote this window
@@ -22723,7 +22743,7 @@ struct Model::Impl {
             if (!layer(L0, mi, p0, T, wp, err)) return false;
             if (dump_l != nullptr && mi == 0) dump_layer(d, d.h, il, p0, T);
             const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
-            if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true), d.hand_flag, wp.win, d.xcnt, s);
+            if (last && mi == 0 && il + 1 < g.nl) xfer_put(hand_xfer(d.hand, d, T, true, il + 1), d.hand_flag, wp.win, d.xcnt, s);
             if (last && il + 1 < g.nl && d.grp == back_grp && !idle_ev.empty()) {   // (idle until the group between is through)
                 CK(cudaEventRecord(idle_ev[(size_t) di], s));
                 idle_win[(size_t) di].store(wp.win, std::memory_order_release);

@@ -3354,6 +3354,122 @@ __device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq
     }
 }
 
+__device__ __forceinline__ void xfer_copy_range(const Xfer& x, bool from_host, size_t u0, size_t u1,
+                                                unsigned local_bid, unsigned local_grid) {
+    for (size_t q = u0 + (size_t) local_bid * blockDim.x + threadIdx.x; q < u1; q += (size_t) local_grid * blockDim.x) {
+        size_t r = q;
+        int i = 0;
+        while (r >= x.bytes[i] / xfer_unit(x, i)) r -= x.bytes[i] / xfer_unit(x, i), ++i;
+        const size_t u = xfer_unit(x, i);
+        if (u == 16) {
+            const uint4* src = (const uint4*) x.src[i] + r;
+            ((uint4*) x.dst[i])[r] = from_host ? ld_fresh(src) : *src;
+        } else if (u == 4) {
+            const unsigned* src = (const unsigned*) x.src[i] + r;
+            ((unsigned*) x.dst[i])[r] = from_host ? ld_fresh(src) : *src;
+        } else {
+            const unsigned char* src = (const unsigned char*) x.src[i] + r;
+            ((unsigned char*) x.dst[i])[r] = from_host ? ld_fresh_byte(src) : *src;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) xfer_put_tiled_kernel(const Xfer x, unsigned* flags, unsigned seq,
+                                                                  unsigned* cnt, int ntiles, int bpt) {
+    pdl_wait();
+    pdl_trigger();
+    const int tile = (int) (blockIdx.x / (unsigned) bpt);
+    const unsigned lbid = blockIdx.x % (unsigned) bpt;
+    const size_t total = xfer_units(x);
+    const size_t u0 = total * (size_t) tile / (size_t) ntiles;
+    const size_t u1 = total * (size_t) (tile + 1) / (size_t) ntiles;
+    xfer_copy_range(x, false, u0, u1, lbid, (unsigned) bpt);
+    if (flags == nullptr) return;
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(cnt + tile, 1u) == (unsigned) bpt - 1u) {
+        cnt[tile] = 0u;
+        __threadfence_system();
+        *(volatile unsigned*) (flags + (size_t) tile * 32) = seq;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) xfer_get_tiled_kernel(const Xfer x, const unsigned* flags, unsigned seq,
+                                                                  int ntiles, int bpt) {
+    pdl_wait();
+    const int tile = (int) (blockIdx.x / (unsigned) bpt);
+    const unsigned lbid = blockIdx.x % (unsigned) bpt;
+    if (threadIdx.x == 0) wait_at_least(flags + (size_t) tile * 32, seq);
+    __syncthreads();
+    pdl_trigger();
+    const size_t total = xfer_units(x);
+    const size_t u0 = total * (size_t) tile / (size_t) ntiles;
+    const size_t u1 = total * (size_t) (tile + 1) / (size_t) ntiles;
+    xfer_copy_range(x, true, u0, u1, lbid, (unsigned) bpt);
+}
+
+__device__ __forceinline__ unsigned f32_to_bf16_pair(float a, float b) {
+    unsigned ua = __float_as_uint(a), ub = __float_as_uint(b);
+    ua += 0x7FFFu + ((ua >> 16) & 1u);
+    ub += 0x7FFFu + ((ub >> 16) & 1u);
+    return (ua >> 16) | (ub & 0xFFFF0000u);
+}
+
+__global__ void __launch_bounds__(kThreads) xfer_put_h_bf16_kernel(const Xfer x, unsigned* flag, unsigned seq, unsigned* cnt) {
+    pdl_wait();
+    pdl_trigger();
+    const size_t n4 = x.bytes[0] / 16;   // segment 0: float4 -> uint2 (4x bf16, 2x smaller wire)
+    const float4* hsrc = (const float4*) x.src[0];
+    uint2* hdst = (uint2*) x.dst[0];
+    for (size_t q = (size_t) blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += (size_t) gridDim.x * blockDim.x) {
+        const float4 v = hsrc[q];
+        hdst[q] = make_uint2(f32_to_bf16_pair(v.x, v.y), f32_to_bf16_pair(v.z, v.w));
+    }
+    if (x.n > 1) {
+        Xfer tail{};
+        tail.n = x.n - 1;
+        for (int i = 0; i < tail.n; ++i) {
+            tail.src[i] = x.src[i + 1];
+            tail.dst[i] = x.dst[i + 1];
+            tail.bytes[i] = x.bytes[i + 1];
+        }
+        xfer_copy(tail, false);
+    }
+    if (flag == nullptr) return;
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0 && atomicAdd(cnt, 1u) == gridDim.x - 1) {
+        *cnt = 0u;
+        __threadfence_system();
+        *(volatile unsigned*) flag = seq;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) xfer_get_h_bf16_kernel(const Xfer x, const unsigned* flag, unsigned seq) {
+    pdl_wait();
+    if (threadIdx.x == 0) wait_at_least(flag, seq);
+    __syncthreads();
+    pdl_trigger();
+    const size_t n4 = x.bytes[0] / 16;   // segment 0: uint2 (4x bf16) -> float4
+    const uint2* hsrc = (const uint2*) x.src[0];
+    float4* hdst = (float4*) x.dst[0];
+    for (size_t q = (size_t) blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += (size_t) gridDim.x * blockDim.x) {
+        const uint2 p = make_uint2(ld_fresh(&hsrc[q].x), ld_fresh(&hsrc[q].y));
+        hdst[q] = make_float4(__uint_as_float((p.x & 0xFFFFu) << 16), __uint_as_float(p.x & 0xFFFF0000u),
+                              __uint_as_float((p.y & 0xFFFFu) << 16), __uint_as_float(p.y & 0xFFFF0000u));
+    }
+    if (x.n > 1) {
+        Xfer tail{};
+        tail.n = x.n - 1;
+        for (int i = 0; i < tail.n; ++i) {
+            tail.src[i] = x.src[i + 1];
+            tail.dst[i] = x.dst[i + 1];
+            tail.bytes[i] = x.bytes[i + 1];
+        }
+        xfer_copy(tail, true);
+    }
+}
+
 __global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq) {
     pdl_wait();
     if (threadIdx.x == 0) wait_at_least(flag, seq);
@@ -4962,10 +5078,49 @@ void win_submit(cudaStream_t s) {
     (void) s;
 #endif
 }
+static int xfer_tiles_for(size_t total) {
+    static const int cfg = [] {
+        const char* v = std::getenv("DS4_XFER_TILES");
+        return v ? std::clamp(std::atoi(v), 1, 8) : 1;
+    }();
+    return (cfg > 1 && total >= 65536) ? cfg : 1;
+}
+void xfer_put_tiled(const Xfer& x, unsigned* flags, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    const size_t total = xfer_units(x);
+    const int ntiles = xfer_tiles_for(total);
+    if (ntiles <= 1) {
+        xfer_put(x, flags, seq, cnt, s);
+        return;
+    }
+    const int bpt = std::max(1, 64 / ntiles);
+    pdl_launch(xfer_put_tiled_kernel, ntiles * bpt, kThreads, 0, s, x, flags, seq, cnt, ntiles, bpt);
+    win_submit(s);
+}
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
     const size_t total = xfer_units(x);
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
     pdl_launch(xfer_get_kernel, blocks, kThreads, 0, s, x, flag, seq);
+}
+void xfer_put_h_bf16(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaStream_t s) {
+    const size_t total = x.bytes[0] / 16;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
+    pdl_launch(xfer_put_h_bf16_kernel, blocks, kThreads, 0, s, x, flag, seq, cnt);
+    win_submit(s);
+}
+void xfer_get_h_bf16(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s) {
+    const size_t total = x.bytes[0] / 16;
+    const int blocks = (int) std::max<size_t>(1, std::min<size_t>(64, (total + kThreads - 1) / kThreads));
+    pdl_launch(xfer_get_h_bf16_kernel, blocks, kThreads, 0, s, x, flag, seq);
+}
+void xfer_get_tiled(const Xfer& x, const unsigned* flags, unsigned seq, cudaStream_t s) {
+    const size_t total = xfer_units(x);
+    const int ntiles = xfer_tiles_for(total);
+    if (ntiles <= 1) {
+        xfer_get(x, flags, seq, s);
+        return;
+    }
+    const int bpt = std::max(1, 64 / ntiles);
+    pdl_launch(xfer_get_tiled_kernel, ntiles * bpt, kThreads, 0, s, x, flags, seq, ntiles, bpt);
 }
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s) {
     if (n > 0) pdl_launch(wait_flags_kernel, 1, 32, 0, s, flags, n, stride, seq);

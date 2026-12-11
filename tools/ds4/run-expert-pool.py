@@ -59,7 +59,7 @@ def main():
     p.add_argument("--vision", choices=("on", "off"), default="off", help="enable the HIP head's built-in vision encoder")
     p.add_argument("--decode-only", action="store_true", help="keep bulk prefill on the lead for A/B testing")
     p.add_argument("--prefill-wire", choices=("f32", "f16"), default="f32")
-    p.add_argument("--prefill-chunk", type=int, choices=(512, 1024, 2048, 2560, 3072, 3584, 4096), default=1024)
+    p.add_argument("--prefill-chunk", type=int, choices=(512, 1024, 1536, 2048, 2560, 3072, 3584, 4096), default=1024)
     p.add_argument("--prefill-swap", type=int, choices=range(65), metavar="0..64", default=4,
                    help="maximum on-demand expert loads a helper accepts per layer chunk; 0 disables")
     p.add_argument("--pin-helper-outputs", action="store_true",
