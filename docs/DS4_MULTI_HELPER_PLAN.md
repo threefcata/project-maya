@@ -93,3 +93,52 @@ On 116, use `--hip-heads 0,1 --helpers auto` to select both XTXs and all
 detected T10s. Both heads offloaded prompt work in the
 [512K OpenCode benchmark](DS4_EXPERT_POOL_BENCHMARKS.md). Greedy parity
 against no helpers and forced worker-failure recovery remain to be tested.
+
+## Multi-socket NUMA affinity and pinned helper outputs
+
+On multi-socket Linux servers where all participating HIP heads and CUDA
+helpers sit on a single PCIe root socket (for example, a dual-socket Xeon
+E5-2683 v3 host with NUMA nodes 0 and 1 and all 3× RX 7900 XTX + 7× NVIDIA GPUs
+on NUMA node 0), two NUMA effects govern throughput and stability:
+
+1. **Remote-socket QPI DMA penalty:** Without NUMA affinity, the OS schedules
+   engine/worker threads across both sockets, placing a large fraction of
+   `/dev/shm` mailboxes and `hipHostMalloc` / `cudaHostAlloc` staging buffers on
+   NUMA node 1 (remote across QPI, distance 21 vs. 10).
+   - `tools/ds4/run-expert-pool.py` auto-detects when all GPUs share one NUMA
+     node on a multi-node host (`MAYA_POOL_NUMA_NODE=auto`, override with an
+     explicit node index or `off`), launches the engine and workers under
+     `numactl --cpunodebind=<node>` (CPU affinity only, preserving
+     `ds4_main.cpp`'s `set_mempolicy(MPOL_LOCAL)` so allocations stay on the
+     GPU's local socket without enabling NUMA hinting faults), and exports
+     `DS4_NUMA_NODE=<node>` so `/dev/shm` mappings are explicitly bound via
+     `mbind(..., MPOL_BIND, ..., MPOL_MF_MOVE)` before pages are faulted.
+
+2. **ROCm `hipHostRegister` (`--pin-helper-outputs`) vs. Linux Automatic NUMA
+   Balancing (`kernel.numa_balancing`):**
+   - Each CUDA worker pins its `/dev/shm` block via `cudaHostRegister`. When
+     `--pin-helper-outputs` is also passed to the HIP lead, ROCm calls
+     `hipHostRegister` on the prompt output slices of `/dev/shm`, creating
+     `amdkfd` `userptr` BOs backed by Linux HMM MMU notifiers (rather than
+     permanently pinned GTT pages).
+   - If `kernel.numa_balancing=1` is active on a multi-socket host, Linux's
+     periodic NUMA scanner (`task_numa_work` / `change_prot_numa`) sweeps
+     `MAP_SHARED` `/dev/shm` PTEs to `PROT_NONE`, firing MMU-notifier
+     invalidations that preempt all HIP user queues and stall in
+     `amdgpu_amdkfd_restore_userptr_worker` for 10–18 seconds.
+   - **Zero-copy mode (`--pin-helper-outputs`):** Requires
+     `kernel.numa_balancing=0` on multi-socket hosts (e.g.
+     `/etc/sysctl.d/99-rocm-numa.conf`), combined with `run-expert-pool.py`'s
+     NUMA node 0 binding and `rh_pool_connect`'s `mlock()` on each `/dev/shm`
+     output slice (`pinned + mlocked`). On a 3× RX 7900 XTX + RTX 2080 + 6× T10
+     rig (157,932-token fresh-state OpenCode replay, `10,10,20` YOCO,
+     `chunk=3072`, FP32 cross-XTX handoff), this eliminated all `userptr` stalls
+     (`0` kernel warnings) and achieved **2,857.3 tok/s** end-to-end prefill
+     (`55.27 s`, **~3,100 tok/s** steady state) and **57.13 tok/s** decode.
+   - **Private-staging fallback (default when `--pin-helper-outputs` is
+     omitted):** Allocates private `hipHostMalloc` GTT output buffers per
+     `(peer, lane)` (`DS4_RHELPER_POOL_STAGE_OUT=1`) and copies ready `/dev/shm`
+     outputs in parallel on CPU threads, avoiding `hipHostRegister` on
+     `/dev/shm` entirely (**2,838.1 tok/s** end-to-end / `55.65 s`,
+     **56.61 tok/s** decode on the same rig, immune even when
+     `kernel.numa_balancing=1`).
