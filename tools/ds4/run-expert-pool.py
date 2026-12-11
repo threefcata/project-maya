@@ -117,6 +117,34 @@ def main():
     shutil.copyfile(seed, front_profile)
     lib = "/usr/local/cuda-13.3/lib64:/usr/local/cuda-13.3/targets/x86_64-linux/lib"
     clean = dict(os.environ)
+    numa_cfg = os.environ.get("MAYA_POOL_NUMA_NODE", "auto").strip().lower()
+    numa_node = None
+    if numa_cfg not in ("", "off", "none", "-1"):
+        if numa_cfg == "auto":
+            if Path("/sys/devices/system/node/node1").exists():
+                gpu_nodes = set()
+                for vendor_path in Path("/sys/bus/pci/devices").glob("*/vendor"):
+                    try:
+                        v = vendor_path.read_text().strip()
+                        if v in ("0x1002", "0x10de"):
+                            cls = (vendor_path.parent / "class").read_text().strip()
+                            if cls.startswith("0x03"):
+                                n = int((vendor_path.parent / "numa_node").read_text().strip())
+                                if n >= 0:
+                                    gpu_nodes.add(n)
+                    except OSError:
+                        pass
+                if len(gpu_nodes) == 1:
+                    numa_node = next(iter(gpu_nodes))
+        else:
+            numa_node = int(numa_cfg)
+    numa_prefix = []
+    if numa_node is not None and shutil.which("numactl"):
+        # Bind CPU affinity only so ds4_main.cpp keeps set_mempolicy(MPOL_LOCAL),
+        # allocating local to Socket `numa_node` without enabling NUMA hinting faults.
+        numa_prefix = ["numactl", f"--cpunodebind={numa_node}"]
+        clean["DS4_NUMA_NODE"] = str(numa_node)
+        print(f"expert pool: binding engine and workers to NUMA node {numa_node}", file=sys.stderr, flush=True)
     for key in ("HIP_VISIBLE_DEVICES", "ROCR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL",
                 "MAYA_API_KEY", "MAYA_MIXED_FRONT", "DS4_SPLIT", "DS4_RHELPER", "DS4_RHELPER_SERVE", "DS4_RHELPER_POOL",
                 "DS4_RHELPER_SHARD", "DS4_RHELPER_SHARD_WEIGHT", "DS4_RHELPER_POOL_PREFILL", "DS4_RHELPER_RESIDENCY", "DS4_RHELPER_POOL_F16",
@@ -129,6 +157,8 @@ def main():
     front_env = dict(ROCR_VISIBLE_DEVICES="GPU-02b51d3f1d81e016", DS4_BORROW="0", MAYA_DS4_SLOT_KEEP="0",
                      DS4_LANE_CAL=str(state / "front-lane.txt"), MAYA_DS4_LATE_FILE="none",
                      MAYA_DS4_LT_STORE=str(state / "front-lt.txt"))
+    if numa_node is not None:
+        front_env["DS4_NUMA_NODE"] = str(numa_node)
     for key in ("DS4_HC_FUSE", "DS4_DECODE_TRIM"):
         if os.environ.get(key):
             front_env[key] = os.environ[key]
@@ -237,7 +267,7 @@ def main():
             weight_lo += weight
             with (state / f"worker-{idx}.log").open("wb") as log:
                 workers.append(subprocess.Popen(
-                    [str(cuda), *common, "--parallel", "1", "--vision", "off", "--max-context", "4352", "--dspark", "none",
+                    [*numa_prefix, str(cuda), *common, "--parallel", "1", "--vision", "off", "--max-context", "4352", "--dspark", "none",
                      "--prefill-chunk", str(a.prefill_chunk), "--reserve-mib", "1024",
                      "--expert-profile", str(profile), "--serve"],
                     cwd=ROOT, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -248,7 +278,7 @@ def main():
         if workers:
             cfg["expert_pool_workers"] = {detected[idx]: worker.pid for idx, worker in zip(ids, workers)}
         config.write_text(json.dumps(cfg, indent=2) + "\n")
-        api = subprocess.Popen([sys.executable, str(ROOT / "serve/server.py"), "--engine", "maya",
+        api = subprocess.Popen([*numa_prefix, sys.executable, str(ROOT / "serve/server.py"), "--engine", "maya",
                                  "--config", str(config), "--port", str(a.port), "--api-key", "", "--parent-pipe"],
                                 cwd=ROOT, env=clean, stdin=subprocess.PIPE, start_new_session=True)
         return api.wait()

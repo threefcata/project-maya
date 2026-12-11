@@ -115,11 +115,25 @@
                 ::usleep(100000);
             }
         }
-        void* v = ::mmap(nullptr, rh_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, fd, 0);
+        void* v = ::mmap(nullptr, rh_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
         ::close(fd);
         if (v == MAP_FAILED) {
             err = "a helper in another engine: mmap errno " + std::to_string(errno);
             return false;
+        }
+#if defined(__linux__)
+        if (const char* nn = std::getenv("DS4_NUMA_NODE"); nn != nullptr && *nn != '\0') {
+            const int node = std::atoi(nn);
+            if (node >= 0 && node < 256) {
+                unsigned long mask[4] = {0, 0, 0, 0};
+                mask[node / 64] = 1ul << (node % 64);
+                (void) syscall(SYS_mbind, v, rh_bytes, 2 /* MPOL_BIND */, mask, 256, 2 /* MPOL_MF_MOVE */);
+            }
+        }
+#endif
+        if (make) {
+            volatile uint8_t* touch = (volatile uint8_t*) v;
+            for (size_t off = 0; off < rh_bytes; off += 4096) touch[off] = 0;
         }
         rh_base = (uint8_t*) v;
         rh_hdr = (RhHdr*) rh_base;

@@ -64,8 +64,9 @@
     int rh_pool_prompt_cap = 0;
     bool rh_pool_pin_outputs = std::getenv("DS4_RHELPER_POOL_PIN_OUT") &&
                                std::atoi(std::getenv("DS4_RHELPER_POOL_PIN_OUT")) != 0;
-    bool rh_pool_stage_outputs = std::getenv("DS4_RHELPER_POOL_STAGE_OUT") == nullptr ||
-                                 std::atoi(std::getenv("DS4_RHELPER_POOL_STAGE_OUT")) != 0;
+    bool rh_pool_stage_outputs = std::getenv("DS4_RHELPER_POOL_STAGE_OUT") != nullptr
+                                     ? std::atoi(std::getenv("DS4_RHELPER_POOL_STAGE_OUT")) != 0
+                                     : !rh_pool_pin_outputs;
 
     static unsigned long long rh_pool_backlog(const RhPoolPeer& p) {
         std::lock_guard<std::mutex> lock(*p.mu);
@@ -584,7 +585,19 @@
                     struct stat sb{};
                     if (::fstat(fd, &sb) == 0 && sb.st_size == (off_t) rh_bytes) {
                         void* v = ::mmap(nullptr, rh_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-                        if (v != MAP_FAILED) p.base = (uint8_t*) v;
+                        if (v != MAP_FAILED) {
+#if defined(__linux__)
+                            if (const char* nn = std::getenv("DS4_NUMA_NODE"); nn != nullptr && *nn != '\0') {
+                                const int node = std::atoi(nn);
+                                if (node >= 0 && node < 256) {
+                                    unsigned long mask[4] = {0, 0, 0, 0};
+                                    mask[node / 64] = 1ul << (node % 64);
+                                    (void) syscall(SYS_mbind, v, rh_bytes, 2 /* MPOL_BIND */, mask, 256, 2 /* MPOL_MF_MOVE */);
+                                }
+                            }
+#endif
+                            p.base = (uint8_t*) v;
+                        }
                     }
                     ::close(fd);
                 }
@@ -619,11 +632,20 @@
                         continue;
                     }
                     if (!rh_pool_pin_outputs) continue;
-                    if (cudaHostRegister(p.base + rh_prompt_shift(lane) + rh_off_pout, bytes, cudaHostRegisterPortable) ==
+                    uint8_t* const pout = p.base + rh_prompt_shift(lane) + rh_off_pout;
+                    bool locked = false;
+#if defined(__linux__)
+                    const uintptr_t ps = 4096;
+                    const uintptr_t lo = reinterpret_cast<uintptr_t>(pout) & ~(ps - 1);
+                    const uintptr_t hi = (reinterpret_cast<uintptr_t>(pout) + bytes + ps - 1) & ~(ps - 1);
+                    locked = ::mlock(reinterpret_cast<const void*>(lo), hi - lo) == 0;
+#endif
+                    if (cudaHostRegister(pout, bytes, cudaHostRegisterPortable) ==
                         cudaSuccess) m.pinned_out = true;
                     else (void) cudaGetLastError();
                     std::fprintf(stderr, "ds4: expert pool: %s lead %d prompt output %s\n", p.name.c_str(), lane,
-                                 m.pinned_out ? "pinned" : "could not pin; using pageable copy");
+                                 m.pinned_out ? (locked ? "pinned + mlocked" : "pinned")
+                                              : "could not pin; using pageable copy");
                 }
                 CK(cudaSetDevice(devs[0].id));
             }
