@@ -22,6 +22,22 @@ Anthropic-compatible API · several requests at once</p>
 <p align="center">Created and led by <b>Peasant Smith</b> (<a href="https://github.com/mw00">@mw00</a>), co-maintained
 with <b><a href="https://github.com/needmorevram">@needmorevram</a></b></p>
 
+> [!NOTE]
+> **Fork notice (`mixed-prefill-decode-pipeline`):** This repository is a fork of upstream [**mw00/project-maya**](https://github.com/mw00/project-maya) focused on **multi-head AMD (HIP/ROCm) + heterogeneous NVIDIA (CUDA) expert-pool serving** for DeepSeek-V4.1-Flash-1017 (748 B) at 512K context.
+
+### Fork Highlights & Improvements
+
+- **Multi-head AMD + multi-worker NVIDIA shared expert pool:** Pipeline trunk layers across multiple HIP/ROCm GPUs (e.g. 3× RX 7900 XTX with 10/10/20 YOCO split + DSpark MTP drafter) while offloading nonresident routed experts across a heterogeneous CUDA worker pool (mixed VRAM sizes supported via capacity-weighted sharding `DS4_RHELPER_SHARD_WEIGHT`, e.g. 1× RTX 2080 8 GB + 6× Tesla T10 16 GB).
+- **100% GPU VRAM expert residency (0 CPU/SSD spillover):** Pre-filtered per-layer VRAM budgeting fits all 15,360 trunk experts + 384 DSpark experts across 176 GB total VRAM (`6,868` trunk + `384` DSpark on the 3× XTX heads, `8,492 / 8,492` nonresident experts in the 7-GPU CUDA pool), eliminating CPU-lane fallback and skipping the 30 GB startup RAM read-ahead (`DS4_WARM_CAP_GB=0`).
+- **Continuous batching & concurrent prefill:** Interleaves decode/DSpark steps with chunked prefill (`MAYA_POOL_CONTINUOUS_BATCH=1`), keeping live decode responsive during long prefills while supporting `--parallel 2` sessions and persistent KV slots.
+- **Zero-copy pinned `/dev/shm` & multi-socket NUMA affinity:** Auto-binds engine and worker processes to the GPU's local NUMA node (`numactl --cpunodebind=<node>` preserving `MPOL_LOCAL` + `mbind` on `/dev/shm`), `mlock()`s pinned `/dev/shm` output slices (`--pin-helper-outputs` with `kernel.numa_balancing=0`, eliminating ROCm `amdkfd` `userptr` stalls), and includes a freeze-free private `hipHostMalloc` staging fallback (`DS4_RHELPER_POOL_STAGE_OUT=1`).
+- **Prefill & cross-GPU transfer optimizations:** Lowered helper prompt offload threshold (`DS4_RHELPER_POOL_PMIN=16`, 5.7×–7.1× faster short prompts), 0.25 ms decode/prompt spin-wait, lossless dead-`cand`/`topk` stripping on cross-XTX handoffs, 4-slot handoff ring (`kHandSlots = 4`), and opt-in `DS4_HAND_BF16=1` wire compression.
+- **Measured on a dual-Xeon rig (3× RX 7900 XTX + RTX 2080 + 6× Tesla T10, DeepSeek-V4.1-Flash IQ2_XXS, 512K ctx, fresh KV):** **~2,857 tok/s** end-to-end (**~3,100 tok/s** steady-state) on a 157,932-token OpenCode session prefill, **52–57 tok/s** decode at 158K context with DSpark, and **66+ tok/s** aggregate parallel-2 decode. See [docs/DS4_MULTI_HELPER_PLAN.md](docs/DS4_MULTI_HELPER_PLAN.md) for architecture and NUMA notes.
+
+<p align="center"><img src="docs/media/expert-pool-monitor.jpg" alt="Maya Monitor: 3x AMD RX 7900 XTX heads and 7x NVIDIA CUDA expert pool workers" width="900"></p>
+
+---
+
 <p align="center"><a href="https://github.com/sponsors/mw00"><img src="https://img.shields.io/badge/Sponsor_on_GitHub-ea4aaa?logo=githubsponsors&logoColor=white&style=for-the-badge" alt="Sponsor on GitHub" height="40"></a>
 <a href="https://buymeacoffee.com/peasantsmith"><img src="https://img.shields.io/badge/Buy_me_a_coffee-FFDD00?logo=buymeacoffee&logoColor=black&style=for-the-badge" alt="Buy Me A Coffee" height="32"></a><br>
 <sub>Project Maya is free. If it runs well on your PC, sponsoring it pays for the test hardware and the work on it.</sub></p>
